@@ -1,7 +1,8 @@
 'use client';
 
 import React from 'react';
-import { Bell, ArrowUpRight, Search, Sun, Moon, Laptop, LogOut } from 'lucide-react';
+import { Bell, ArrowUpRight, Sun, Moon, Laptop, LogOut } from 'lucide-react';
+import { CommandPalette } from './command-palette';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Avatar, AvatarFallback } from './ui/avatar';
@@ -30,27 +31,9 @@ export function Header() {
 
   return (
     <header className="h-14 border-b border-border bg-card/80 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-20 transition-colors">
-      {/* Left: Breadcrumbs & Search */}
+      {/* Left: Global search (⌘K command palette) */}
       <div className="flex items-center gap-6">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground font-medium">
-          <span className="hover:text-foreground transition-colors cursor-pointer">
-            Enterprise Attendance
-          </span>
-          <span className="text-border">/</span>
-          <span className="text-foreground font-semibold">Control Plane</span>
-        </div>
-
-        <div className="hidden md:flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-muted/50 border border-border/80 text-xs text-muted-foreground w-72 focus-within:border-primary/50 focus-within:bg-background transition-all">
-          <Search className="w-3.5 h-3.5 shrink-0" />
-          <input
-            type="text"
-            placeholder="Search devices, punches, logs..."
-            className="bg-transparent border-none outline-none text-xs text-foreground placeholder:text-muted-foreground w-full"
-          />
-          <kbd className="hidden lg:inline-flex h-4 select-none items-center gap-1 rounded bg-background px-1.5 font-mono text-[10px] text-muted-foreground border border-border">
-            ⌘K
-          </kbd>
-        </div>
+        <CommandPalette />
       </div>
 
       {/* Right: Telemetry, Theme Toggle & User */}

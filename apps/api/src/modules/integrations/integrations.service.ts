@@ -481,6 +481,106 @@ export class IntegrationsService {
     };
   }
 
+  /**
+   * Pre-save signed test dispatch for the add/edit form. Sends a SIGNED sample
+   * event to the URL typed into the form and reports the real delivery result,
+   * without needing the integration to be saved and without recording anything
+   * (so it never pollutes delivery stats or the audit trail).
+   *
+   * - With `integrationId` (edit mode) the payload is signed with that
+   *   integration's real derived key, so a correctly-configured receiver
+   *   verifies it and answers 2xx — a genuine end-to-end test.
+   * - Without an id (create mode) the payload is signed with a provisional key.
+   *   It proves reachability and shows the signed request + signature, but the
+   *   receiver cannot verify it until the integration is saved and its signing
+   *   key registered (`provisional: true`).
+   */
+  public async testReachability(
+    endpointUrl: string,
+    authType?: string,
+    integrationId?: number,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>> {
+    const url = (endpointUrl || '').trim();
+    if (!/^https?:\/\/.+/i.test(url)) {
+      return {
+        reachable: false,
+        accepted: false,
+        success: false,
+        httpStatus: null,
+        latencyMs: 0,
+        error: 'Enter a valid http(s) URL before testing.',
+        endpointUrl: url,
+      };
+    }
+    const timeout = Math.min(Math.max(Number(timeoutMs) || 8000, 1000), 30000);
+    const normalizedAuth = String(authType || 'HMAC_SHA256').toUpperCase();
+    const isSigned = normalizedAuth !== 'NONE';
+    const provisional = !integrationId || integrationId <= 0;
+    // A deterministic provisional id (0) gives a stable preview key before save.
+    const signId = provisional ? 0 : Number(integrationId);
+
+    const sample = this.sampleEvent();
+    const payload = JSON.stringify(sample);
+    const timestamp = Date.now().toString();
+    const eventId = String(sample['eventId']);
+    const signature = isSigned
+      ? this.computeSignature(signId, normalizedAuth, payload, timestamp)
+      : null;
+    const signingKey = !isSigned
+      ? null
+      : normalizedAuth === 'ED25519'
+        ? this.signer.ed25519PublicKey(signId).pem
+        : this.signingSecret(signId);
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Attendance-Event-Id': eventId,
+      'X-Attendance-Timestamp': timestamp,
+      ...(signature
+        ? {
+            'X-Attendance-Signature': signature,
+            'X-Attendance-Signature-Algorithm': normalizedAuth,
+          }
+        : {}),
+      'X-Attendance-Attempt': '1',
+      'User-Agent': 'Enterprise-Attendance-Integration-Platform/1.0',
+    };
+
+    const start = Date.now();
+    let httpStatus: number | null = null;
+    let responseExcerpt = '';
+    let error: string | null = null;
+    let reachable = false;
+
+    try {
+      const response = await this.httpPost(url, payload, headers, timeout);
+      httpStatus = response.statusCode;
+      responseExcerpt = response.body.slice(0, 300);
+      reachable = true; // got an HTTP response → host is up and the URL routes
+    } catch (err: unknown) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+    const latencyMs = Date.now() - start;
+    const accepted = httpStatus != null && httpStatus >= 200 && httpStatus < 300;
+
+    return {
+      // `success` = delivered and accepted (2xx); `reachable` = host answered.
+      success: accepted,
+      reachable,
+      accepted,
+      httpStatus,
+      latencyMs,
+      error,
+      responseExcerpt,
+      endpointUrl: url,
+      authType: normalizedAuth,
+      signature,
+      signingKey,
+      provisional,
+    };
+  }
+
   private httpPost(
     urlStr: string,
     body: string,

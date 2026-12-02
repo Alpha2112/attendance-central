@@ -13,6 +13,7 @@ import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { IntegrationsService } from './integrations.service.js';
 import { CreateIntegrationDto } from './dto/create-integration.dto.js';
 import { UpdateIntegrationDto } from './dto/update-integration.dto.js';
+import { TestReachabilityDto } from './dto/test-reachability.dto.js';
 import { RequirePermissions } from '../auth/decorators.js';
 
 @ApiTags('Outbound Integrations')
@@ -60,6 +61,20 @@ export class IntegrationsController {
   @ApiOperation({ summary: 'Send a signed test webhook and record the delivery attempt' })
   test(@Param('id', ParseIntPipe) id: number) {
     return this.service.testDispatch(id);
+  }
+
+  @Post('test-reachability')
+  @RequirePermissions('integrations.test')
+  @ApiOperation({
+    summary: 'Signed test dispatch to a URL before saving (records nothing)',
+  })
+  testReachability(@Body() dto: TestReachabilityDto) {
+    return this.service.testReachability(
+      dto.endpointUrl,
+      dto.authType,
+      dto.integrationId,
+      dto.timeoutMs,
+    );
   }
 
   @Delete(':id')

@@ -126,6 +126,13 @@ export default function PunchesPage() {
     if (nextCursor && !loadingMore) fetchPunches(nextCursor);
   };
 
+  // Deep-link support: the command palette (⌘K) opens /punches?search=… to
+  // prefill the search box. Read it once on mount (client-only).
+  useEffect(() => {
+    const s = new URLSearchParams(window.location.search).get('search');
+    if (s) setSearchTerm(s);
+  }, []);
+
   useEffect(() => {
     fetchPunches();
   }, [fetchPunches]);

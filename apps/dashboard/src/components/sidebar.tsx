@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCcw,
 } from 'lucide-react';
 import { Badge } from './ui/badge';
 import { cn } from '@/lib/utils';
@@ -48,7 +49,12 @@ const navSections: { title: string; items: NavItem[] }[] = [
         permission: 'punches.view',
       },
       { name: 'Punch Logs', href: '/punches', icon: FileText, permission: 'punches.view' },
-      { name: 'Manual Sync', href: '/sync', icon: DownloadCloud, permission: 'punches.manual_sync' },
+      {
+        name: 'Manual Sync',
+        href: '/sync',
+        icon: DownloadCloud,
+        permission: 'punches.manual_sync',
+      },
     ],
   },
   {
@@ -72,6 +78,12 @@ const navSections: { title: string; items: NavItem[] }[] = [
         href: '/integrations',
         icon: Send,
         permission: 'integrations.view',
+      },
+      {
+        name: 'Punch Log Recovery',
+        href: '/recovery',
+        icon: RotateCcw,
+        permission: 'deliveries.view',
       },
       { name: 'Alerts & DLQ', href: '/alerts', icon: ShieldAlert, permission: 'alerts.view' },
       { name: 'Audit Logs', href: '/audit', icon: Activity, permission: 'audit.view' },

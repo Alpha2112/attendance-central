@@ -51,7 +51,10 @@ export class WebhookDispatcher {
     outboxEventId: string,
     payload: unknown,
     attemptNumber = 1,
+    meta?: { triggerSource?: string; actor?: string },
   ): Promise<WebhookDeliveryResult> {
+    const triggerSource = meta?.triggerSource ?? 'AUTOMATIC';
+    const actor = meta?.actor;
     const start = Date.now();
     const payloadStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
     const timestamp = Date.now().toString();
@@ -104,6 +107,8 @@ export class WebhookDispatcher {
         responseExcerpt: response.body.substring(0, 500),
         error: isSuccess ? undefined : `HTTP ${response.statusCode}`,
         nextRetryAt,
+        triggerSource,
+        actor,
       });
 
       return {
@@ -131,6 +136,8 @@ export class WebhookDispatcher {
         requestPayload: payloadStr,
         error: errMsg,
         nextRetryAt,
+        triggerSource,
+        actor,
       });
 
       return {
@@ -227,21 +234,25 @@ export class WebhookDispatcher {
     responseExcerpt?: string;
     error?: string;
     nextRetryAt?: Date;
+    triggerSource?: string;
+    actor?: string;
   }): Promise<void> {
     if (!this.db) return;
 
     try {
       await this.db.query(
         `INSERT INTO delivery_attempts (
-          integration_id, outbox_event_id, attempt_number, status,
+          integration_id, outbox_event_id, attempt_number, status, trigger_source, actor,
           http_status_code, latency_ms, request_payload, response_excerpt,
           error_message, next_retry_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           data.integrationId,
           data.outboxEventId,
           data.attemptNumber,
           data.status,
+          data.triggerSource ?? 'AUTOMATIC',
+          data.actor ?? null,
           data.httpStatusCode ?? null,
           data.latencyMs ?? null,
           // request_payload is a JSON column; pass the already-serialized JSON

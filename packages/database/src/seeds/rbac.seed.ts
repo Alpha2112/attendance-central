@@ -83,6 +83,10 @@ const PERMISSIONS: PermDef[] = [
   { code: 'integrations.delete', name: 'Delete Integration', description: 'Delete a webhook integration.', module: 'Outbound & Telemetry', page: 'Integrations & Outbox', action: 'delete' },
   { code: 'integrations.test', name: 'Test Integration', description: 'Send a test webhook dispatch.', module: 'Outbound & Telemetry', page: 'Integrations & Outbox', action: 'test' },
 
+  // Punch Log Recovery (webhook delivery monitoring + manual resend)
+  { code: 'deliveries.view', name: 'View Delivery Recovery', description: 'Open Punch Log Recovery and view webhook delivery status, failures and history.', module: 'Outbound & Telemetry', page: 'Punch Log Recovery', action: 'view' },
+  { code: 'deliveries.recover', name: 'Recover Deliveries', description: 'Manually resend failed/undelivered punch logs to a webhook receiver.', module: 'Outbound & Telemetry', page: 'Punch Log Recovery', action: 'sync' },
+
   // Alerts & DLQ
   { code: 'alerts.view', name: 'View Alerts', description: 'View alerts and the dead-letter queue.', module: 'Outbound & Telemetry', page: 'Alerts & DLQ', action: 'view' },
   { code: 'alerts.manage', name: 'Manage Alerts', description: 'Retry/resolve alerts and DLQ entries.', module: 'Outbound & Telemetry', page: 'Alerts & DLQ', action: 'edit' },

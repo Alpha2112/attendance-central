@@ -469,6 +469,77 @@ export default function IntegrationsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Pre-save signed test dispatch for the add/edit form.
+  const [reachTesting, setReachTesting] = useState(false);
+  const [reachResult, setReachResult] = useState<{
+    success: boolean;
+    reachable: boolean;
+    httpStatus: number | null;
+    latencyMs: number;
+    error: string | null;
+    signature: string | null;
+    provisional: boolean;
+  } | null>(null);
+
+  const handleTestReachability = async () => {
+    const url = form.endpointUrl.trim();
+    if (!/^https?:\/\/.+/i.test(url)) {
+      setReachResult({
+        success: false,
+        reachable: false,
+        httpStatus: null,
+        latencyMs: 0,
+        error: 'Enter a valid http(s) URL first.',
+        signature: null,
+        provisional: false,
+      });
+      return;
+    }
+    setReachTesting(true);
+    setReachResult(null);
+    try {
+      const res = await fetch('/api/integrations/test-reachability', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpointUrl: url,
+          authType: form.authType,
+          ...(editingId ? { integrationId: editingId } : {}),
+        }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        reachable?: boolean;
+        httpStatus?: number | null;
+        latencyMs?: number;
+        error?: string | null;
+        signature?: string | null;
+        provisional?: boolean;
+      };
+      setReachResult({
+        success: Boolean(data.success),
+        reachable: Boolean(data.reachable),
+        httpStatus: data.httpStatus ?? null,
+        latencyMs: Number(data.latencyMs ?? 0),
+        error: data.error ?? null,
+        signature: data.signature ?? null,
+        provisional: Boolean(data.provisional),
+      });
+    } catch (err) {
+      setReachResult({
+        success: false,
+        reachable: false,
+        httpStatus: null,
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : 'Test dispatch failed',
+        signature: null,
+        provisional: false,
+      });
+    } finally {
+      setReachTesting(false);
+    }
+  };
+
   // Transient success/error toast (top-right).
   const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const showToast = (text: string, type: 'success' | 'error' = 'success') => {
@@ -480,6 +551,7 @@ export default function IntegrationsPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [revealKey, setRevealKey] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: number; name: string } | null>(null);
 
   // Registered tenants/organizations for the webhook dropdowns.
   const [tenants, setTenants] = useState<Array<{ id: number; code: string; name: string }>>([]);
@@ -577,6 +649,7 @@ export default function IntegrationsPage() {
     setEditingId(null);
     setForm({ ...EMPTY_FORM });
     setFormError(null);
+    setReachResult(null);
     void loadRegistry();
     setShowForm(true);
   };
@@ -599,6 +672,7 @@ export default function IntegrationsPage() {
       deviceCode: asCsv(filterRules?.['deviceCode']),
     });
     setFormError(null);
+    setReachResult(null);
     setDetail(null);
     void loadRegistry();
     setShowForm(true);
@@ -672,14 +746,14 @@ export default function IntegrationsPage() {
     }
   };
 
-  const handleDelete = async (id: number, name?: string) => {
-    if (
-      !window.confirm(
-        `Delete webhook subscription${name ? ` "${name}"` : ''}? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+  // Open the confirmation drawer (replaces the native confirm popup).
+  const requestDelete = (id: number, name?: string) => {
+    setDeleteTarget({ id, name: name || `Integration #${id}` });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const { id } = deleteTarget;
     setDeletingId(id);
     try {
       const res = await fetch(`/api/integrations/${id}`, { method: 'DELETE' });
@@ -693,6 +767,7 @@ export default function IntegrationsPage() {
       showToast('Failed to delete subscription', 'error');
     } finally {
       setDeletingId(null);
+      setDeleteTarget(null);
     }
   };
 
@@ -972,7 +1047,7 @@ export default function IntegrationsPage() {
                         className="h-7 px-2 text-xs font-medium text-rose-500 border-rose-500/30 hover:bg-rose-500/10"
                         title="Delete"
                         disabled={deletingId === item.id}
-                        onClick={() => void handleDelete(item.id, item.name)}
+                        onClick={() => requestDelete(item.id, item.name)}
                       >
                         <Trash2 className="h-3 w-3" />
                       </Button>
@@ -1016,7 +1091,10 @@ export default function IntegrationsPage() {
               <Input
                 required
                 value={form.endpointUrl}
-                onChange={(e) => setForm({ ...form, endpointUrl: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, endpointUrl: e.target.value });
+                  if (reachResult) setReachResult(null);
+                }}
                 placeholder="https://hrms.example.com/api/attendance/events"
               />
             </div>
@@ -1134,7 +1212,10 @@ export default function IntegrationsPage() {
               />
               <select
                 value={form.authType}
-                onChange={(e) => setForm({ ...form, authType: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, authType: e.target.value });
+                  if (reachResult) setReachResult(null);
+                }}
                 className="w-full h-9 rounded-md border border-border bg-background px-2 text-sm"
               >
                 <option value="HMAC_SHA256">HMAC-SHA256 (shared secret)</option>
@@ -1169,19 +1250,70 @@ export default function IntegrationsPage() {
                 <AlertTriangle className="h-3 w-3" /> {formError}
               </p>
             )}
-            <div className="flex items-center justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={() => setShowForm(false)}>
-                Cancel
+            {/* Pre-save signed test dispatch result. Records nothing. */}
+            {reachResult && (
+              <div
+                className={`text-xs space-y-1 ${
+                  reachResult.success
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : reachResult.reachable
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                <p className="flex items-center gap-1.5">
+                  {reachResult.success ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  {reachResult.success
+                    ? `Test webhook delivered — HTTP ${reachResult.httpStatus} in ${reachResult.latencyMs}ms`
+                    : reachResult.reachable
+                      ? `Endpoint responded HTTP ${reachResult.httpStatus} in ${reachResult.latencyMs}ms${
+                          reachResult.provisional
+                            ? ' — register this integration’s signing key on the receiver, then retest'
+                            : ' — delivery not accepted'
+                        }`
+                      : `Not reachable — ${reachResult.error ?? 'no response'}`}
+                </p>
+                {reachResult.signature && (
+                  <p className="font-mono text-[10px] opacity-80 break-all text-muted-foreground">
+                    X-Attendance-Signature: {reachResult.signature}
+                  </p>
+                )}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleTestReachability()}
+                disabled={reachTesting || !form.endpointUrl.trim()}
+              >
+                <Zap className={`h-3.5 w-3.5 mr-1.5 ${reachTesting ? 'animate-pulse' : ''}`} />
+                {reachTesting ? 'Testing…' : 'Test reachability'}
               </Button>
-              <Button type="submit" size="sm" disabled={submitting} className="font-semibold">
-                {submitting
-                  ? editingId
-                    ? 'Saving…'
-                    : 'Registering…'
-                  : editingId
-                    ? 'Save Changes'
-                    : 'Register Subscription'}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setShowForm(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={submitting} className="font-semibold">
+                  {submitting
+                    ? editingId
+                      ? 'Saving…'
+                      : 'Registering…'
+                    : editingId
+                      ? 'Save Changes'
+                      : 'Register Subscription'}
+                </Button>
+              </div>
             </div>
           </div>
         </form>
@@ -1333,7 +1465,7 @@ export default function IntegrationsPage() {
                 variant="outline"
                 size="sm"
                 className="text-rose-500 border-rose-500/30 hover:bg-rose-500/10"
-                onClick={() => void handleDelete(detail.id, detail.name)}
+                onClick={() => requestDelete(detail.id, detail.name)}
               >
                 <Trash2 className="h-3.5 w-3.5 mr-1" /> Delete
               </Button>
@@ -1377,6 +1509,58 @@ export default function IntegrationsPage() {
             </div>
           </>
         )}
+      </Drawer>
+
+      {/* Delete confirmation — side drawer (replaces the native confirm popup) */}
+      <Drawer
+        open={!!deleteTarget}
+        onClose={() => deletingId === null && setDeleteTarget(null)}
+        title="Delete Webhook Subscription"
+        subtitle="This action cannot be undone"
+        icon={Trash2}
+        width="md"
+      >
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3.5 flex gap-3">
+            <AlertTriangle className="h-5 w-5 text-rose-500 shrink-0 mt-0.5" />
+            <div className="space-y-1 text-sm">
+              <p className="font-medium text-foreground">Delete “{deleteTarget?.name}”?</p>
+              <p className="text-xs text-muted-foreground">
+                The webhook subscription will stop receiving attendance events immediately. Past
+                delivery attempts are kept for audit, but this receiver can no longer be selected
+                for automatic delivery or manual recovery.
+              </p>
+            </div>
+          </div>
+        </div>
+        <div className="border-t border-border/60 bg-muted/20 p-3 flex items-center justify-end gap-2 shrink-0">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setDeleteTarget(null)}
+            disabled={deletingId !== null}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+            onClick={() => void confirmDelete()}
+            disabled={deletingId !== null}
+          >
+            {deletingId !== null ? (
+              <>
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5 animate-spin" /> Deleting…
+              </>
+            ) : (
+              <>
+                <Trash2 className="h-3.5 w-3.5 mr-1.5" /> Delete subscription
+              </>
+            )}
+          </Button>
+        </div>
       </Drawer>
     </div>
   );

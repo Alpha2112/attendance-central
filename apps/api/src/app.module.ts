@@ -15,6 +15,7 @@ import { UsersModule } from './modules/users/users.module.js';
 import { RolesModule } from './modules/roles/roles.module.js';
 import { AuditModule } from './modules/audit/audit.module.js';
 import { SettingsModule } from './modules/settings/settings.module.js';
+import { RecoveryModule } from './modules/recovery/recovery.module.js';
 
 @Module({
   imports: [
@@ -36,6 +37,7 @@ import { SettingsModule } from './modules/settings/settings.module.js';
     UsersModule,
     RolesModule,
     SettingsModule,
+    RecoveryModule,
   ],
 })
 export class AppModule {}

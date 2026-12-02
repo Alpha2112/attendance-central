@@ -20,6 +20,7 @@ const ROUTE_PERMISSIONS: Record<string, string> = {
   '/mappings': 'mappings.view',
   '/organizations': 'organizations.view',
   '/integrations': 'integrations.view',
+  '/recovery': 'deliveries.view',
   '/alerts': 'alerts.view',
   '/audit': 'audit.view',
   '/settings': 'settings.view',
