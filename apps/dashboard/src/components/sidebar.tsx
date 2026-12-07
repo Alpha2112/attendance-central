@@ -21,6 +21,13 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RotateCcw,
+  Boxes,
+  Package,
+  CreditCard,
+  TrendingUp,
+  ScrollText,
+  HeartPulse,
+  Globe,
 } from 'lucide-react';
 import { Badge } from './ui/badge';
 import { cn } from '@/lib/utils';
@@ -68,7 +75,7 @@ const navSections: { title: string; items: NavItem[] }[] = [
     title: 'Outbound & Telemetry',
     items: [
       {
-        name: 'Organizations & Tenants',
+        name: 'Organizations',
         href: '/organizations',
         icon: Building2,
         permission: 'organizations.view',
@@ -96,19 +103,80 @@ const navSections: { title: string; items: NavItem[] }[] = [
     ],
   },
   {
+    title: 'Platform Administration',
+    items: [
+      {
+        name: 'Tenant Management',
+        href: '/tenants',
+        icon: Boxes,
+        permission: 'tenants.manage',
+      },
+      {
+        name: 'Subscription Plans',
+        href: '/plans',
+        icon: Package,
+        permission: 'plans.view',
+      },
+      {
+        name: 'Domain Management',
+        href: '/platform/domains',
+        icon: Globe,
+        permission: 'tenants.manage',
+      },
+      {
+        name: 'Platform Analytics',
+        href: '/platform/analytics',
+        icon: TrendingUp,
+        permission: 'platform.analytics',
+      },
+      {
+        name: 'System Health',
+        href: '/platform/health',
+        icon: HeartPulse,
+        permission: 'platform.health',
+      },
+      {
+        name: 'Platform Audit Log',
+        href: '/platform/audit',
+        icon: ScrollText,
+        permission: 'platform.audit',
+      },
+      {
+        name: 'Platform Config',
+        href: '/platform/settings',
+        icon: SettingsIcon,
+        permission: 'platform.settings',
+      },
+    ],
+  },
+  {
     title: 'Access Control',
     items: [
       { name: 'Users', href: '/users', icon: Users, permission: 'users.view' },
       { name: 'Roles & Permissions', href: '/roles', icon: ShieldCheck, permission: 'roles.view' },
+      {
+        name: 'Tenant Profile',
+        href: '/tenant-profile',
+        icon: Building2,
+        permission: 'organizations.view',
+      },
+      {
+        name: 'Billing & Plans',
+        href: '/billing',
+        icon: CreditCard,
+        permission: 'dashboard.view',
+      },
     ],
   },
 ];
 
 const STORAGE_KEY = 'sidebar-collapsed';
 
-export function Sidebar() {
+export function Sidebar({ hidePlatformAdmin = false }: { hidePlatformAdmin?: boolean } = {}) {
   const pathname = usePathname();
-  const { can } = useAuth();
+  const { can, user } = useAuth();
+  // Brand subtitle reflects the active workspace rather than a hardcoded org.
+  const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'PLATFORM';
   const [collapsed, setCollapsed] = useState(false);
 
   // Restore the saved preference; default to collapsed on narrow screens.
@@ -134,8 +202,11 @@ export function Sidebar() {
       return next;
     });
 
-  // Only show sections/items the current user is permitted to view.
+  // Only show sections/items the current user is permitted to view. On a tenant
+  // workspace host, the platform-admin console is hidden entirely (the tenant
+  // workspace and the super-admin console are separate experiences).
   const visibleSections = navSections
+    .filter((section) => !(hidePlatformAdmin && section.title === 'Platform Administration'))
     .map((section) => ({
       ...section,
       items: section.items.filter((item) => !item.permission || can(item.permission)),
@@ -169,7 +240,7 @@ export function Sidebar() {
                   Techive Enterprise
                 </div>
                 <div className="text-[10px] text-muted-foreground font-mono truncate">
-                  ORG-TECHIVE · PROD
+                  {workspaceLabel} · PROD
                 </div>
               </div>
             )}

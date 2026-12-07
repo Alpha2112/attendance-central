@@ -22,8 +22,11 @@ import {
   type BulkValidateResult,
   type BulkImportResult,
 } from './dto/bulk-mapping.dto.js';
+import { UseGuards } from '@nestjs/common';
 import { type DeviceEmployeeMappingWithDevice } from '@attendance/database';
-import { RequirePermissions } from '../auth/decorators.js';
+import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
+import { type TenantContext } from '../auth/auth.types.js';
+import { FeatureGuard, RequireFeature } from '../entitlements/feature.guard.js';
 
 @ApiTags('Biometric Identity Mappings')
 @Controller(['mappings', 'api/v1/mappings'])
@@ -36,9 +39,10 @@ export class MappingsController {
   @ApiQuery({ name: 'org', required: false, description: 'Organization code or numeric ID' })
   @ApiResponse({ status: 200, description: 'List of device employee mappings' })
   public async listMappings(
+    @CurrentTenant() tenant: TenantContext,
     @Query('org') org?: string,
   ): Promise<DeviceEmployeeMappingWithDevice[]> {
-    return this.mappingsService.findAll(org);
+    return this.mappingsService.findAll(org, tenant);
   }
 
   @Get(':id')
@@ -48,8 +52,9 @@ export class MappingsController {
   @ApiResponse({ status: 200, description: 'Mapping entity with terminal metadata' })
   public async getMapping(
     @Param('id', ParseIntPipe) id: number,
+    @CurrentTenant() tenant: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
-    return this.mappingsService.findById(id);
+    return this.mappingsService.findById(id, tenant);
   }
 
   @Post()
@@ -59,8 +64,9 @@ export class MappingsController {
   @ApiResponse({ status: 201, description: 'Created/Updated mapping entity' })
   public async createMapping(
     @Body() dto: CreateMappingApiDto,
+    @CurrentTenant() tenant: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
-    return this.mappingsService.create(dto);
+    return this.mappingsService.create(dto, tenant);
   }
 
   @Post('bulk/validate')
@@ -68,17 +74,25 @@ export class MappingsController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Validate a batch of employee mappings without writing' })
   @ApiResponse({ status: 200, description: 'Per-row validation and summary' })
-  public async validateBulk(@Body() dto: BulkValidateDto): Promise<BulkValidateResult> {
-    return this.mappingsService.validateBulk(dto?.rows ?? [], dto?.defaults);
+  public async validateBulk(
+    @Body() dto: BulkValidateDto,
+    @CurrentTenant() tenant: TenantContext,
+  ): Promise<BulkValidateResult> {
+    return this.mappingsService.validateBulk(dto?.rows ?? [], dto?.defaults, tenant);
   }
 
   @Post('bulk/import')
   @RequirePermissions('mappings.create')
+  @UseGuards(FeatureGuard)
+  @RequireFeature('bulk_import')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Import a validated batch of employee mappings (idempotent upsert)' })
   @ApiResponse({ status: 200, description: 'Per-row import results and summary' })
-  public async importBulk(@Body() dto: BulkImportDto): Promise<BulkImportResult> {
-    return this.mappingsService.importBulk(dto?.rows ?? [], dto?.defaults);
+  public async importBulk(
+    @Body() dto: BulkImportDto,
+    @CurrentTenant() tenant: TenantContext,
+  ): Promise<BulkImportResult> {
+    return this.mappingsService.importBulk(dto?.rows ?? [], dto?.defaults, tenant);
   }
 
   @Patch(':id')
@@ -89,8 +103,9 @@ export class MappingsController {
   public async updateMapping(
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdateMappingApiDto,
+    @CurrentTenant() tenant: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
-    return this.mappingsService.update(id, dto);
+    return this.mappingsService.update(id, dto, tenant);
   }
 
   @Delete(':id')
@@ -101,8 +116,9 @@ export class MappingsController {
   @ApiResponse({ status: 200, description: 'Mapping successfully deleted' })
   public async deleteMapping(
     @Param('id', ParseIntPipe) id: number,
+    @CurrentTenant() tenant: TenantContext,
   ): Promise<{ success: boolean; id: number }> {
-    await this.mappingsService.delete(id);
+    await this.mappingsService.delete(id, tenant);
     return { success: true, id };
   }
 }

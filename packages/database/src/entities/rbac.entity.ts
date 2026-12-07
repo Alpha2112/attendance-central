@@ -8,6 +8,8 @@ export interface UserEntity extends RowDataPacket {
   full_name: string;
   avatar_url: string | null;
   status: string; // ACTIVE | INACTIVE
+  /** NULL until the user confirms their email (Phase 2 onboarding). */
+  email_verified_at: Date | null;
   must_change_password: number; // 0 | 1
   last_login_at: Date | null;
   created_at: Date;

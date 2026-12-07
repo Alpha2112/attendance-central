@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Can } from '@/components/can';
+import { useAuth } from '@/lib/auth';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -129,6 +130,9 @@ const makeGroup = (): CredentialGroup => ({
 });
 
 export default function MappingsPage() {
+  const { user } = useAuth();
+  // Label the header with the active workspace rather than a hardcoded org.
+  const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'WORKSPACE';
   const [mappings, setMappings] = useState<MappingItem[]>([]);
   const [devices, setDevices] = useState<DeviceOption[]>([]);
   const [orgs, setOrgs] = useState<OrgOption[]>([]);
@@ -678,7 +682,7 @@ export default function MappingsPage() {
               Identity Resolution
             </Badge>
             <Badge variant="outline" className="text-xs font-mono text-muted-foreground">
-              ORG-TECHIVE
+              {workspaceLabel}
             </Badge>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">

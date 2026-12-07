@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useAuth } from '@/lib/auth';
 import {
   Send,
   Plus,
@@ -455,6 +456,13 @@ const EMPTY_FORM = {
 type FormState = typeof EMPTY_FORM;
 
 export default function IntegrationsPage() {
+  // In a tenant workspace the tenant is implicit, so the webhook Tenant picker is
+  // hidden for non-platform users (deliveries are already scoped to their tenant).
+  const { user } = useAuth();
+  const isPlatform = user?.scope === 'PLATFORM';
+  // Label the header with the active workspace rather than a hardcoded org.
+  const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'WORKSPACE';
+
   const [items, setItems] = useState<IntegrationItem[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -804,7 +812,7 @@ export default function IntegrationsPage() {
               Outbound Dispatch
             </Badge>
             <Badge variant="outline" className="text-xs font-mono text-muted-foreground">
-              ORG-TECHIVE
+              {workspaceLabel}
             </Badge>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
@@ -1098,50 +1106,52 @@ export default function IntegrationsPage() {
                 placeholder="https://hrms.example.com/api/attendance/events"
               />
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className={`grid gap-3 ${isPlatform ? 'grid-cols-2' : 'grid-cols-1'}`}>
               {/* Tenant — selecting one filters the Organization list below it. */}
-              <div>
-                <LabelWithInfo
-                  label="Tenant (optional)"
-                  info="Select a registered Tenant. Its code is injected into each delivered payload as tenantId for the receiver to match on. Leave as None to omit tenantId."
-                />
-                <select
-                  value={form.tenantId}
-                  onChange={(e) => {
-                    const code = e.target.value;
-                    const t = tenants.find((x) => x.code === code);
-                    const keepOrg =
-                      !form.organizationId ||
-                      !t ||
-                      orgs.some((o) => o.code === form.organizationId && o.tenantId === t.id);
-                    setForm({
-                      ...form,
-                      tenantId: code,
-                      organizationId: keepOrg ? form.organizationId : '',
-                    });
-                  }}
-                  className="w-full h-9 rounded-md border border-border bg-background px-2 text-sm"
-                >
-                  <option value="">— None —</option>
-                  {form.tenantId && !tenants.some((t) => t.code === form.tenantId) && (
-                    <option value={form.tenantId}>{form.tenantId} (unregistered)</option>
+              {isPlatform && (
+                <div>
+                  <LabelWithInfo
+                    label="Tenant (optional)"
+                    info="Select a registered Tenant. Its code is injected into each delivered payload as tenantId for the receiver to match on. Leave as None to omit tenantId."
+                  />
+                  <select
+                    value={form.tenantId}
+                    onChange={(e) => {
+                      const code = e.target.value;
+                      const t = tenants.find((x) => x.code === code);
+                      const keepOrg =
+                        !form.organizationId ||
+                        !t ||
+                        orgs.some((o) => o.code === form.organizationId && o.tenantId === t.id);
+                      setForm({
+                        ...form,
+                        tenantId: code,
+                        organizationId: keepOrg ? form.organizationId : '',
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-border bg-background px-2 text-sm"
+                  >
+                    <option value="">— None —</option>
+                    {form.tenantId && !tenants.some((t) => t.code === form.tenantId) && (
+                      <option value={form.tenantId}>{form.tenantId} (unregistered)</option>
+                    )}
+                    {tenants.map((t) => (
+                      <option key={t.id} value={t.code}>
+                        {t.name} ({t.code})
+                      </option>
+                    ))}
+                  </select>
+                  {tenants.length === 0 && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1">
+                      No tenants yet.{' '}
+                      <a href="/organizations" className="underline">
+                        Register one
+                      </a>
+                      .
+                    </p>
                   )}
-                  {tenants.map((t) => (
-                    <option key={t.id} value={t.code}>
-                      {t.name} ({t.code})
-                    </option>
-                  ))}
-                </select>
-                {tenants.length === 0 && (
-                  <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1">
-                    No tenants yet.{' '}
-                    <a href="/organizations" className="underline">
-                      Register one
-                    </a>
-                    .
-                  </p>
-                )}
-              </div>
+                </div>
+              )}
               {/* Organization — filtered to the selected Tenant's organizations. */}
               <div>
                 <LabelWithInfo
@@ -1200,7 +1210,7 @@ export default function IntegrationsPage() {
             <p className="text-[11px] text-muted-foreground -mt-1">
               Pick registered records (manage them on the{' '}
               <a href="/organizations" className="underline">
-                Organizations &amp; Tenants
+                {isPlatform ? 'Organizations & Tenants' : 'Organizations'}
               </a>{' '}
               page). Their codes are injected into each delivered payload; the receiver must mirror
               them.

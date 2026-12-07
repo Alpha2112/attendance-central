@@ -71,13 +71,17 @@ describe('PunchesController', () => {
   });
 
   it('should simulate/ingest a test punch event', async () => {
-    const ingested = await controller.simulatePunch({
-      deviceCode: 'DEV-HQ-HIK01',
-      employeeId: 'EMP-1001',
-      vendorUserId: '1001',
-      punchType: 'IN',
-      verificationType: 'FACE',
-    });
+    const ingested = await controller.simulatePunch(
+      {
+        deviceCode: 'DEV-HQ-HIK01',
+        employeeId: 'EMP-1001',
+        vendorUserId: '1001',
+        punchType: 'IN',
+        verificationType: 'FACE',
+      },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { userId: 1, scope: 'TENANT', tenantId: 11, organizationId: 21 } as any,
+    );
     expect(ingested.employeeId).toBe('EMP-1001');
     expect(ingested.verificationType).toBe('FACE');
   });

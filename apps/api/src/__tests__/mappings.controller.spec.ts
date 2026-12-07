@@ -62,14 +62,15 @@ describe('MappingsController', () => {
   });
 
   it('should update existing mapping', async () => {
-    const updated = await controller.updateMapping(1, { status: 'INACTIVE' });
+    const updated = await controller.updateMapping(1, { status: 'INACTIVE' }, undefined as never);
     expect(updated.status).toBe('INACTIVE');
-    expect(service.update).toHaveBeenCalledWith(1, { status: 'INACTIVE' });
+    // The controller now forwards the tenant context (undefined in this unit test).
+    expect(service.update).toHaveBeenCalledWith(1, { status: 'INACTIVE' }, undefined);
   });
 
   it('should delete mapping by ID', async () => {
-    const res = await controller.deleteMapping(1);
+    const res = await controller.deleteMapping(1, undefined as never);
     expect(res).toEqual({ success: true, id: 1 });
-    expect(service.delete).toHaveBeenCalledWith(1);
+    expect(service.delete).toHaveBeenCalledWith(1, undefined);
   });
 });

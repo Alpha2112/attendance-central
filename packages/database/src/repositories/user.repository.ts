@@ -88,6 +88,14 @@ export class UserRepository {
     await this.client.query('UPDATE users SET last_login_at = NOW(6) WHERE id = ?', [id]);
   }
 
+  /** Marks the user's email as verified (idempotent — only sets it once). */
+  public async markEmailVerified(id: number): Promise<void> {
+    await this.client.query(
+      'UPDATE users SET email_verified_at = NOW(6) WHERE id = ? AND email_verified_at IS NULL',
+      [id],
+    );
+  }
+
   public async delete(id: number): Promise<void> {
     await this.client.query('DELETE FROM users WHERE id = ?', [id]);
   }

@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
   orgFindByCode: vi.fn(),
   deviceFindByOrgAndCode: vi.fn(),
   deviceListByOrg: vi.fn(),
+  deviceFindById: vi.fn(),
   mappingCreateOrUpdate: vi.fn(),
   mappingUpdate: vi.fn(),
   mappingFindById: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock('@attendance/database', () => ({
   DeviceRepository: class {
     findByOrgAndCode = h.deviceFindByOrgAndCode;
     listByOrg = h.deviceListByOrg;
+    findById = h.deviceFindById;
   },
   OrganizationRepository: class {
     findById = h.orgFindById;
@@ -204,5 +206,39 @@ describe('MappingsService — employee ↔ organization binding', () => {
       10,
       expect.objectContaining({ organizationId: undefined, status: 'INACTIVE' }),
     );
+  });
+});
+
+describe('MappingsService — tenant isolation on create', () => {
+  const TENANT = { userId: 1, scope: 'TENANT', tenantId: 100, organizationId: 5 } as any;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    h.mappingCreateOrUpdate.mockResolvedValue(10);
+    h.mappingFindById.mockResolvedValue(mappingRow(5));
+  });
+
+  it('rejects a mapping targeting a device in another tenant', async () => {
+    h.orgFindById.mockResolvedValue({ id: 5, code: 'ORG-A', name: 'A', tenant_id: 100 }); // caller's org
+    h.deviceFindById.mockResolvedValue({ id: 99, tenant_id: 200 }); // foreign device
+    const svc = makeService();
+    await expect(
+      svc.create(
+        { organizationId: 5, deviceId: 99, externalEmployeeId: 'E', vendorUserId: '1' } as any,
+        TENANT,
+      ),
+    ).rejects.toThrow(/device not found in your tenant/i);
+    expect(h.mappingCreateOrUpdate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a mapping bound to an organization in another tenant', async () => {
+    h.orgFindById.mockResolvedValue({ id: 5, code: 'ORG-X', name: 'X', tenant_id: 200 }); // foreign org
+    const svc = makeService();
+    await expect(
+      svc.create(
+        { organizationId: 5, deviceId: 7, externalEmployeeId: 'E', vendorUserId: '1' } as any,
+        TENANT,
+      ),
+    ).rejects.toThrow(/organization not found in your tenant/i);
   });
 });

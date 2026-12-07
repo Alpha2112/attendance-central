@@ -110,6 +110,86 @@ describe('RecoveryService.redeliver', () => {
   });
 });
 
+describe('RecoveryService.redeliver — tenant isolation', () => {
+  const TENANT = { userId: 1, scope: 'TENANT' as const, tenantId: 100, organizationId: 10 };
+
+  it('refuses to resend an event the tenant does not own (no dispatch)', async () => {
+    h.dbQuery.mockImplementation(async (sql: string) => {
+      if (/FROM integrations WHERE id = \?/i.test(sql)) return [INTEGRATION]; // owns receiver
+      if (/SELECT 1 FROM delivery_attempts da JOIN integrations i/i.test(sql)) return []; // event not owned
+      return [];
+    });
+    const svc = new RecoveryService(db, logger);
+    const res = await svc.redeliver(['foreign-fp'], 7, 'admin@x', TENANT);
+
+    expect(res.summary).toMatchObject({ total: 1, delivered: 0, failed: 1 });
+    expect(res.results[0]!.message).toMatch(/not found for this tenant/i);
+    expect(h.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('resends an event the tenant owns', async () => {
+    h.dispatch.mockResolvedValue({ success: true, statusCode: 200, isRetryable: false });
+    h.dbQuery.mockImplementation(async (sql: string) => {
+      if (/FROM integrations WHERE id = \?/i.test(sql)) return [INTEGRATION];
+      if (/SELECT 1 FROM delivery_attempts da JOIN integrations i/i.test(sql)) return [{ '1': 1 }]; // owned
+      if (/SELECT payload FROM outbox_events/i.test(sql))
+        return [{ payload: JSON.stringify({ eventId: 'fp1' }) }];
+      if (/COALESCE\(MAX\(attempt_number\)/i.test(sql)) return [{ n: 2 }];
+      return [];
+    });
+    const svc = new RecoveryService(db, logger);
+    const res = await svc.redeliver(['fp1'], 7, 'admin@x', TENANT);
+
+    expect(res.summary).toMatchObject({ total: 1, delivered: 1, failed: 0 });
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('RecoveryService.getDelivery — tenant isolation', () => {
+  const TENANT = { userId: 1, scope: 'TENANT' as const, tenantId: 100, organizationId: 10 };
+  // A platform admin confined to a workspace host (must still prove ownership).
+  const PLATFORM_IN_WS = {
+    userId: 9,
+    scope: 'PLATFORM' as const,
+    tenantId: 3,
+    organizationId: 1,
+    workspaceTenantId: 11,
+  };
+
+  it('404s for a tenant with no delivery record for the event', async () => {
+    h.dbQuery.mockImplementation(async (sql: string) =>
+      /SELECT 1 FROM delivery_attempts da JOIN integrations i/i.test(sql) ? [] : [],
+    );
+    const svc = new RecoveryService(db, logger);
+    await expect(svc.getDelivery('fp1', TENANT)).rejects.toThrow(/No delivery record/i);
+  });
+
+  it('404s for a confined platform admin with no delivery record (not bypassed)', async () => {
+    h.dbQuery.mockImplementation(async (sql: string) =>
+      /SELECT 1 FROM delivery_attempts da JOIN integrations i/i.test(sql) ? [] : [],
+    );
+    const svc = new RecoveryService(db, logger);
+    await expect(svc.getDelivery('fp1', PLATFORM_IN_WS)).rejects.toThrow(/No delivery record/i);
+  });
+
+  it('returns detail when the caller owns a delivery record for the event', async () => {
+    h.dbQuery.mockImplementation(async (sql: string) => {
+      if (/SELECT 1 FROM delivery_attempts da JOIN integrations i/i.test(sql)) return [{ '1': 1 }];
+      if (/FROM outbox_events WHERE event_id/i.test(sql))
+        return [{ payload: '{}', status: 'PENDING' }];
+      if (/FROM delivery_attempts da\s+LEFT JOIN integrations/i.test(sql))
+        return [
+          { id: 1, integration_id: 7, attempt_number: 1, status: 'FAILED', created_at: new Date() },
+        ];
+      return [];
+    });
+    const svc = new RecoveryService(db, logger);
+    const d = await svc.getDelivery('fp1', TENANT);
+    expect(d.eventId).toBe('fp1');
+    expect(d.attempts).toHaveLength(1);
+  });
+});
+
 describe('RecoveryService.getStats', () => {
   it('aggregates per (event × receiver) delivery records', async () => {
     h.dbQuery.mockImplementation(async (sql: string) => {

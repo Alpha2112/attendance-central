@@ -12,8 +12,8 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { UsersService } from './users.service.js';
-import { RequirePermissions, CurrentUser } from '../auth/decorators.js';
-import { type AuthUser } from '../auth/auth.types.js';
+import { RequirePermissions, CurrentUser, CurrentTenant } from '../auth/decorators.js';
+import { type AuthUser, type TenantContext } from '../auth/auth.types.js';
 
 @ApiTags('users')
 @ApiBearerAuth()
@@ -24,14 +24,14 @@ export class UsersController {
   @Get()
   @RequirePermissions('users.view')
   @ApiOperation({ summary: 'List all users' })
-  public list() {
-    return this.usersService.list();
+  public list(@CurrentTenant() tenant: TenantContext) {
+    return this.usersService.list(tenant);
   }
 
   @Get(':id')
   @RequirePermissions('users.view')
-  public getOne(@Param('id') id: string) {
-    return this.usersService.getOne(Number(id));
+  public getOne(@Param('id') id: string, @CurrentTenant() tenant: TenantContext) {
+    return this.usersService.getOne(Number(id), tenant);
   }
 
   @Post()
@@ -46,8 +46,9 @@ export class UsersController {
       status?: string;
       roleIds?: number[];
     },
+    @CurrentTenant() tenant: TenantContext,
   ) {
-    return this.usersService.create(dto);
+    return this.usersService.create(dto, tenant);
   }
 
   @Patch(':id')
@@ -55,8 +56,9 @@ export class UsersController {
   public update(
     @Param('id') id: string,
     @Body() dto: { email?: string; fullName?: string; status?: string; avatarUrl?: string | null },
+    @CurrentTenant() tenant: TenantContext,
   ) {
-    return this.usersService.update(Number(id), dto);
+    return this.usersService.update(Number(id), dto, tenant);
   }
 
   @Patch(':id/status')
@@ -65,26 +67,39 @@ export class UsersController {
     @Param('id') id: string,
     @Body() dto: { active?: boolean },
     @CurrentUser() actor: AuthUser,
+    @CurrentTenant() tenant: TenantContext,
   ) {
-    return this.usersService.setStatus(Number(id), dto?.active !== false, actor.id);
+    return this.usersService.setStatus(Number(id), dto?.active !== false, actor.id, tenant);
   }
 
   @Post(':id/reset-password')
   @RequirePermissions('users.reset_password')
   @HttpCode(HttpStatus.OK)
-  public resetPassword(@Param('id') id: string, @Body() dto: { newPassword?: string }) {
-    return this.usersService.resetPassword(Number(id), dto?.newPassword);
+  public resetPassword(
+    @Param('id') id: string,
+    @Body() dto: { newPassword?: string },
+    @CurrentTenant() tenant: TenantContext,
+  ) {
+    return this.usersService.resetPassword(Number(id), dto?.newPassword, tenant);
   }
 
   @Patch(':id/roles')
   @RequirePermissions('users.assign_roles')
-  public assignRoles(@Param('id') id: string, @Body() dto: { roleIds?: number[] }) {
-    return this.usersService.assignRoles(Number(id), dto?.roleIds ?? []);
+  public assignRoles(
+    @Param('id') id: string,
+    @Body() dto: { roleIds?: number[] },
+    @CurrentTenant() tenant: TenantContext,
+  ) {
+    return this.usersService.assignRoles(Number(id), dto?.roleIds ?? [], tenant);
   }
 
   @Delete(':id')
   @RequirePermissions('users.delete')
-  public remove(@Param('id') id: string, @CurrentUser() actor: AuthUser) {
-    return this.usersService.remove(Number(id), actor.id);
+  public remove(
+    @Param('id') id: string,
+    @CurrentUser() actor: AuthUser,
+    @CurrentTenant() tenant: TenantContext,
+  ) {
+    return this.usersService.remove(Number(id), actor.id, tenant);
   }
 }

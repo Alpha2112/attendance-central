@@ -91,7 +91,9 @@ function qs(f: Filters): string {
 }
 
 export default function AuditPage() {
-  const { can } = useAuth();
+  const { can, user } = useAuth();
+  // Label the header with the active workspace rather than a hardcoded org.
+  const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'WORKSPACE';
   const [filters, setFilters] = useState<Filters>(EMPTY);
   const [data, setData] = useState<{ items: AuditLog[]; total: number; page: number; pageSize: number }>(
     { items: [], total: 0, page: 1, pageSize: 25 },
@@ -219,7 +221,7 @@ export default function AuditPage() {
               Compliance &amp; Security
             </Badge>
             <Badge variant="outline" className="text-xs font-mono text-muted-foreground">
-              ORG-TECHIVE
+              {workspaceLabel}
             </Badge>
           </div>
           <h1 className="text-xl md:text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">

@@ -8,6 +8,13 @@ import { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
 import { CreateMappingApiDto } from './dto/create-mapping.dto.js';
 import { UpdateMappingApiDto } from './dto/update-mapping.dto.js';
+import { type TenantContext } from '../auth/auth.types.js';
+import {
+  ownsTenantRow,
+  assertTenantOwnership,
+  resolveWriteTenantId,
+  activeTenantScope,
+} from '../auth/tenant-scope.js';
 import {
   type BulkMappingRowDto,
   type BulkDefaultsDto,
@@ -50,7 +57,10 @@ export class MappingsService {
     this.orgRepo = new OrganizationRepository(this.dbClient);
   }
 
-  public async findAll(orgIdOrCode?: string | number): Promise<DeviceEmployeeMappingWithDevice[]> {
+  public async findAll(
+    orgIdOrCode?: string | number,
+    tenant?: TenantContext,
+  ): Promise<DeviceEmployeeMappingWithDevice[]> {
     let numericOrgId: number | undefined;
     if (orgIdOrCode) {
       if (typeof orgIdOrCode === 'number') {
@@ -60,13 +70,23 @@ export class MappingsService {
         if (org) numericOrgId = org.id;
       }
     }
-    return this.mappingRepo.findAll(numericOrgId);
+    const rows = await this.mappingRepo.findAll(numericOrgId);
+    // Tenant isolation: confine to the caller's tenant (the optional org filter
+    // only narrows within it). Platform scope sees everything.
+    if (!tenant || activeTenantScope(tenant).all) return rows;
+    return rows.filter((r) => ownsTenantRow(tenant, r.tenant_id));
   }
 
-  public async findById(id: number): Promise<DeviceEmployeeMappingWithDevice> {
+  public async findById(
+    id: number,
+    tenant?: TenantContext,
+  ): Promise<DeviceEmployeeMappingWithDevice> {
     const mapping = await this.mappingRepo.findById(id);
     if (!mapping) {
       throw new NotFoundException(`Identity mapping with ID ${id} not found`);
+    }
+    if (tenant) {
+      assertTenantOwnership(tenant, mapping.tenant_id, `Identity mapping with ID ${id} not found`);
     }
     return mapping;
   }
@@ -104,9 +124,35 @@ export class MappingsService {
     return byCode.id;
   }
 
-  public async create(dto: CreateMappingApiDto): Promise<DeviceEmployeeMappingWithDevice> {
-    // 1. Resolve organization (defaults to org 1 when none supplied)
-    const orgId = await this.resolveOrganizationId(dto.organizationId, 1);
+  /** Rejects a mapping targeting a device outside the caller's tenant. */
+  private async assertDeviceInTenant(
+    deviceId: number | undefined,
+    tenant?: TenantContext,
+  ): Promise<void> {
+    if (!deviceId || !tenant) return;
+    const device = await this.deviceRepo.findById(deviceId);
+    assertTenantOwnership(tenant, device?.tenant_id, 'Target device not found in your tenant');
+  }
+
+  public async create(
+    dto: CreateMappingApiDto,
+    tenant?: TenantContext,
+  ): Promise<DeviceEmployeeMappingWithDevice> {
+    // 1. Resolve organization. Workspace-confined callers default to their
+    //    workspace org; any explicit org must belong to their tenant.
+    const fallbackOrg = tenant && !activeTenantScope(tenant).all ? tenant.organizationId : 1;
+    const orgId = await this.resolveOrganizationId(dto.organizationId, fallbackOrg);
+    // Tenant isolation + stamping only in a tenant context; legacy calls unchanged.
+    let writeTenantId: number | null = null;
+    if (tenant) {
+      const targetOrg = await this.orgRepo.findById(orgId);
+      assertTenantOwnership(
+        tenant,
+        targetOrg?.tenant_id,
+        'Target organization not found in your tenant',
+      );
+      writeTenantId = resolveWriteTenantId(tenant, targetOrg?.tenant_id ?? null);
+    }
 
     // 2. Resolve target device
     let targetDeviceId = dto.deviceId;
@@ -127,6 +173,10 @@ export class MappingsService {
       }
     }
 
+    // A mapping may only target a device in the caller's tenant (an explicit
+    // dto.deviceId bypasses the org-scoped resolution above, so check it here).
+    await this.assertDeviceInTenant(targetDeviceId, tenant);
+
     // 3. Metadata packing
     const metadata: Record<string, unknown> = {};
     if (dto.employeeName) metadata['employeeName'] = dto.employeeName;
@@ -135,6 +185,7 @@ export class MappingsService {
 
     const mappingId = await this.mappingRepo.createOrUpdate({
       organizationId: orgId,
+      tenantId: writeTenantId ?? undefined,
       deviceId: targetDeviceId,
       externalEmployeeId: dto.externalEmployeeId,
       vendorUserId: dto.vendorUserId,
@@ -153,14 +204,15 @@ export class MappingsService {
       'Created identity mapping',
     );
 
-    return await this.findById(mappingId);
+    return await this.findById(mappingId, tenant);
   }
 
   public async update(
     id: number,
     dto: UpdateMappingApiDto,
+    tenant?: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
-    const existing = await this.findById(id);
+    const existing = await this.findById(id, tenant);
 
     // Merge metadata
     const metadata: Record<string, unknown> = { ...(existing.metadata || {}) };
@@ -174,6 +226,11 @@ export class MappingsService {
       dto.organizationId !== undefined && dto.organizationId !== ''
         ? await this.resolveOrganizationId(dto.organizationId, existing.organization_id)
         : undefined;
+    // A re-bound organization must belong to the caller's tenant.
+    if (newOrgId !== undefined && tenant) {
+      const targetOrg = await this.orgRepo.findById(newOrgId);
+      assertTenantOwnership(tenant, targetOrg?.tenant_id, 'Target organization not found in your tenant');
+    }
     const effectiveOrgId = newOrgId ?? existing.organization_id;
 
     let targetDeviceId = dto.deviceId;
@@ -181,6 +238,8 @@ export class MappingsService {
       const dev = await this.deviceRepo.findByOrgAndCode(effectiveOrgId, dto.deviceCode);
       if (dev) targetDeviceId = dev.id;
     }
+    // A re-bound device must belong to the caller's tenant.
+    await this.assertDeviceInTenant(targetDeviceId, tenant);
 
     await this.mappingRepo.update(id, {
       externalEmployeeId: dto.externalEmployeeId,
@@ -193,11 +252,11 @@ export class MappingsService {
     });
 
     this.logger.info({ id }, 'Updated identity mapping');
-    return await this.findById(id);
+    return await this.findById(id, tenant);
   }
 
-  public async delete(id: number): Promise<void> {
-    await this.findById(id);
+  public async delete(id: number, tenant?: TenantContext): Promise<void> {
+    await this.findById(id, tenant);
     await this.mappingRepo.delete(id);
     this.logger.info({ id }, 'Deleted identity mapping');
   }
@@ -213,8 +272,9 @@ export class MappingsService {
   public async validateBulk(
     rows: BulkMappingRowDto[],
     defaults?: BulkDefaultsDto,
+    tenant?: TenantContext,
   ): Promise<BulkValidateResult> {
-    const validated = await this.normalizeAndValidate(rows ?? [], defaults);
+    const validated = await this.normalizeAndValidate(rows ?? [], defaults, tenant);
 
     const summary = {
       total: validated.length,
@@ -238,9 +298,14 @@ export class MappingsService {
   public async importBulk(
     rows: BulkMappingRowDto[],
     defaults?: BulkDefaultsDto,
+    tenant?: TenantContext,
   ): Promise<BulkImportResult> {
-    const validated = await this.normalizeAndValidate(rows ?? [], defaults);
+    const validated = await this.normalizeAndValidate(rows ?? [], defaults, tenant);
     const results: ImportRowResult[] = [];
+    // Map org -> tenant so each upsert is stamped with the correct isolation
+    // tenant_id (tenant callers always write into their own tenant).
+    const orgTenant = new Map<number, number | null>();
+    for (const o of await this.orgRepo.list()) orgTenant.set(o.id, o.tenant_id ?? null);
 
     for (const row of validated) {
       const n = row.normalized;
@@ -261,8 +326,14 @@ export class MappingsService {
         if (n.organizationName) metadata['department'] = n.organizationName;
         if (n.cardNo) metadata['cardNo'] = n.cardNo;
 
+        // Stamp the active tenant (workspace-confined caller → that workspace),
+        // else the org's own tenant for an unconfined platform import.
+        const writeTenantId = tenant
+          ? resolveWriteTenantId(tenant, orgTenant.get(n.organizationId!) ?? null)
+          : (orgTenant.get(n.organizationId!) ?? null);
         const mappingId = await this.mappingRepo.createOrUpdate({
           organizationId: n.organizationId!,
+          tenantId: writeTenantId ?? undefined,
           deviceId: n.deviceId!,
           externalEmployeeId: n.externalEmployeeId,
           vendorUserId: n.vendorUserId,
@@ -301,12 +372,23 @@ export class MappingsService {
   }
 
   /** Build the shared lookup maps used to validate a whole batch in one pass. */
-  private async buildBulkContext(): Promise<BulkContext> {
-    const [orgs, devices, existing] = await Promise.all([
+  private async buildBulkContext(tenant?: TenantContext): Promise<BulkContext> {
+    const [allOrgs, allDevices, allExisting] = await Promise.all([
       this.orgRepo.list(),
       this.deviceRepo.findAll(),
       this.mappingRepo.findAll(),
     ]);
+
+    // Tenant isolation: inside a workspace (a true tenant, or a platform admin
+    // confined to a workspace host) validation/import runs only against that
+    // tenant's orgs, devices and mappings, so a row referencing another tenant's
+    // org/device simply fails to resolve (reported as an error) and no
+    // cross-tenant write is possible. An unconfined platform admin sees everything.
+    const scoped = tenant != null && !activeTenantScope(tenant).all;
+    const inTenant = (t: number | null | undefined): boolean => !scoped || ownsTenantRow(tenant, t);
+    const orgs = allOrgs.filter((o) => inTenant(o.tenant_id));
+    const devices = allDevices.filter((d) => inTenant(d.tenant_id));
+    const existing = (allExisting as _MappingRow[]).filter((m) => inTenant(m.tenant_id));
 
     const orgById = new Map<number, OrganizationEntity>();
     const orgByCode = new Map<string, OrganizationEntity>();
@@ -348,8 +430,9 @@ export class MappingsService {
   private async normalizeAndValidate(
     rows: BulkMappingRowDto[],
     defaults?: BulkDefaultsDto,
+    tenant?: TenantContext,
   ): Promise<ValidatedRow[]> {
-    const ctx = await this.buildBulkContext();
+    const ctx = await this.buildBulkContext(tenant);
     const seenDeviceVendor = new Map<string, number>(); // key -> first row index
     const seenDeviceEmp = new Map<string, number>();
     const out: ValidatedRow[] = [];
@@ -411,8 +494,9 @@ export class MappingsService {
       } else if (deviceCodeRef) {
         // Prefer a device matching the resolved org, else fall back to any match.
         device =
-          (org ? ctx.deviceByOrgCode.get(`${org.id}::${deviceCodeRef.toLowerCase()}`) : undefined) ??
-          ctx.deviceByCode.get(deviceCodeRef.toLowerCase());
+          (org
+            ? ctx.deviceByOrgCode.get(`${org.id}::${deviceCodeRef.toLowerCase()}`)
+            : undefined) ?? ctx.deviceByCode.get(deviceCodeRef.toLowerCase());
         if (!device) err('deviceCode', `Unknown target terminal "${deviceCodeRef}".`);
       } else {
         err('deviceId', 'Target terminal is required.');
@@ -447,7 +531,10 @@ export class MappingsService {
         if (ctx.existingDeviceEmp.has(key)) willUpdate = true;
       }
       if (willUpdate) {
-        warn('externalEmployeeId', 'A mapping for this employee/terminal already exists — it will be updated.');
+        warn(
+          'externalEmployeeId',
+          'A mapping for this employee/terminal already exists — it will be updated.',
+        );
       }
 
       const normalized: NormalizedRow = {

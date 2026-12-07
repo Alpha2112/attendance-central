@@ -40,6 +40,7 @@ export interface LivePunch {
   deviceId: number;
   deviceCode: string;
   deviceName: string;
+  organizationCode?: string | null;
   vendor: 'HIKVISION' | 'ZKTECO' | 'SUPREMA' | string;
   punchType: 'IN' | 'OUT' | 'BREAK_OUT' | 'BREAK_IN' | string;
   verificationType: 'FACE' | 'FINGERPRINT' | 'CARD' | 'PIN' | 'QR' | string;
@@ -509,7 +510,7 @@ export default function LiveStreamPage() {
                     {
                       topic: 'attendance.normalized.v1',
                       eventId: `evt-norm-${selectedPunch.id}`,
-                      organizationId: 'ORG-TECHIVE',
+                      organizationId: selectedPunch.organizationCode || 'ORG-TECHIVE',
                       employeeId: selectedPunch.employeeId,
                       deviceId: selectedPunch.deviceCode,
                       vendor: selectedPunch.vendor,

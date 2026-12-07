@@ -32,7 +32,9 @@ interface DeviceItem {
 }
 
 export default function AlertsPage() {
-  const { can } = useAuth();
+  const { can, user } = useAuth();
+  // Label the header with the active workspace rather than a hardcoded org.
+  const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'WORKSPACE';
   const [health, setHealth] = useState<Health | null>(null);
   const [stats, setStats] = useState<IntStats | null>(null);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
@@ -137,7 +139,7 @@ export default function AlertsPage() {
               Reliability & Quarantine
             </Badge>
             <Badge variant="outline" className="text-xs font-mono text-muted-foreground">
-              ORG-TECHIVE
+              {workspaceLabel}
             </Badge>
           </div>
           <h1 className="text-xl md:text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">

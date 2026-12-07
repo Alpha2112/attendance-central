@@ -12,15 +12,14 @@ import {
   CheckCircle2,
   AlertCircle,
   RefreshCw,
-  Link2,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Can } from '@/components/can';
+import { useAuth } from '@/lib/auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { StatTile } from '@/components/stat-tile';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import {
   Table,
   TableBody,
@@ -55,12 +54,16 @@ interface Organization {
 type Kind = 'tenant' | 'org';
 
 export default function OrganizationsPage() {
+  // Tenant-scoped users work inside a single tenant workspace, so all
+  // cross-tenant UI (tenant picker, tenant column, tenant metric) is hidden —
+  // their tenant is implicit and the backend assigns it automatically.
+  const { user } = useAuth();
+  const isPlatform = user?.scope === 'PLATFORM';
+
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [tab, setTab] = useState<Kind>('tenant');
-  const [tenantSearch, setTenantSearch] = useState('');
   const [orgSearch, setOrgSearch] = useState('');
 
   const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
@@ -102,11 +105,6 @@ export default function OrganizationsPage() {
   useEffect(() => {
     load();
   }, [load]);
-
-  const filteredTenants = useMemo(() => {
-    const q = tenantSearch.trim().toLowerCase();
-    return q ? tenants.filter((t) => `${t.name} ${t.code}`.toLowerCase().includes(q)) : tenants;
-  }, [tenants, tenantSearch]);
 
   const filteredOrgs = useMemo(() => {
     const q = orgSearch.trim().toLowerCase();
@@ -173,12 +171,6 @@ export default function OrganizationsPage() {
   const openCreate = (kind: Kind) => {
     setModal({ kind, id: null });
     setForm({ code: '', name: '', status: 'ACTIVE', tenantId: '', parentId: '' });
-    setFormError(null);
-  };
-
-  const openEditTenant = (t: Tenant) => {
-    setModal({ kind: 'tenant', id: t.id });
-    setForm({ code: t.code, name: t.name, status: t.status, tenantId: '', parentId: '' });
     setFormError(null);
   };
 
@@ -284,10 +276,12 @@ export default function OrganizationsPage() {
         <div>
           <h1 className="text-xl font-bold text-foreground flex items-center gap-2">
             <Building2 className="h-5 w-5 text-primary" />
-            Organizations &amp; Tenants
+            {isPlatform ? 'Organizations & Tenants' : 'Organizations'}
           </h1>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Register and manage the Tenants and Organizations used by Sender Webhooks.
+            {isPlatform
+              ? 'Manage Organizations used by Sender Webhooks. Tenants are shown read-only — they are provisioned through onboarding and the platform admin console.'
+              : 'Manage your organizations — the structure used by Sender Webhooks.'}
           </p>
         </div>
         <Button
@@ -309,19 +303,21 @@ export default function OrganizationsPage() {
         ).length;
         const assignedOrgs = orgs.filter((o) => o.tenantId != null).length;
         return (
-          <div className="grid grid-cols-2 gap-3">
-            <StatTile
-              title="Tenants"
-              value={String(tenants.length)}
-              delta={tenants.length ? `${activeTenants} active` : undefined}
-              deltaType="positive"
-              hint="registered"
-              icon={Boxes}
-            />
+          <div className={`grid gap-3 ${isPlatform ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            {isPlatform && (
+              <StatTile
+                title="Tenants"
+                value={String(tenants.length)}
+                delta={tenants.length ? `${activeTenants} active` : undefined}
+                deltaType="positive"
+                hint="registered"
+                icon={Boxes}
+              />
+            )}
             <StatTile
               title="Organizations"
               value={String(orgs.length)}
-              delta={orgs.length ? `${assignedOrgs} assigned` : undefined}
+              delta={orgs.length && isPlatform ? `${assignedOrgs} assigned` : undefined}
               deltaType="neutral"
               hint="registered"
               icon={Building2}
@@ -330,185 +326,91 @@ export default function OrganizationsPage() {
         );
       })()}
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as Kind)}>
-        <TabsList>
-          <TabsTrigger value="tenant">Tenants</TabsTrigger>
-          <TabsTrigger value="org">Organizations</TabsTrigger>
-        </TabsList>
-
-        {/* ---------------- Tenants ---------------- */}
-        <TabsContent value="tenant">
-          <Card className="border-border/60 bg-card/60 backdrop-blur-md shadow-sm">
-            <CardHeader className="p-4 pb-2">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div>
-                  <CardTitle className="text-sm font-semibold">Tenants</CardTitle>
-                  <CardDescription className="text-xs">
-                    A Tenant owns one or more Organizations.
-                  </CardDescription>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="relative">
-                    <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
-                    <Input
-                      value={tenantSearch}
-                      onChange={(e) => setTenantSearch(e.target.value)}
-                      placeholder="Search tenants..."
-                      className="h-8 pl-8 text-xs w-44"
-                    />
-                  </div>
-                  <Can perm="tenants.create">
-                    <Button
-                      size="sm"
-                      className="h-8 text-xs font-semibold"
-                      onClick={() => openCreate('tenant')}
-                    >
-                      <Plus className="h-3.5 w-3.5 mr-1" /> Register Tenant
-                    </Button>
-                  </Can>
-                </div>
-              </div>
-            </CardHeader>
-            <CardContent className="p-0">
-              {loading ? (
-                <LoadingRow />
-              ) : filteredTenants.length === 0 ? (
-                <EmptyState
-                  icon={Boxes}
-                  title={tenants.length === 0 ? 'No tenants yet' : 'No matches'}
-                  body={
-                    tenants.length === 0
-                      ? 'Register a tenant to start grouping organizations.'
-                      : 'No tenants match your search.'
-                  }
-                  action={tenants.length === 0 ? () => openCreate('tenant') : undefined}
-                  actionLabel="Register Tenant"
-                />
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Name</TableHead>
-                      <TableHead>Code</TableHead>
-                      <TableHead>Organizations</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead className="text-right">Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredTenants.map((t) => (
-                      <TableRow key={t.id}>
-                        <TableCell className="font-semibold text-foreground">{t.name}</TableCell>
-                        <TableCell className="font-mono text-xs text-muted-foreground">
-                          {t.code}
-                        </TableCell>
-                        <TableCell>
-                          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                            <Link2 className="h-3 w-3" /> {t.organizationCount}
-                          </span>
-                        </TableCell>
-                        <TableCell>{statusBadge(t.status)}</TableCell>
-                        <TableCell className="text-right">
-                          <RowActions
-                            onEdit={() => openEditTenant(t)}
-                            onDelete={() =>
-                              setDeleting({ kind: 'tenant', id: t.id, label: t.name })
-                            }
-                          />
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-
+      <div>
         {/* ---------------- Organizations ---------------- */}
-        <TabsContent value="org">
-          <Card className="border-border/60 bg-card/60 backdrop-blur-md shadow-sm">
-            <CardHeader className="p-4 pb-2">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div>
-                  <CardTitle className="text-sm font-semibold">Organizations</CardTitle>
-                  <CardDescription className="text-xs">
-                    An unlimited-depth tree — nest organizations from the top root down to the
-                    deepest child. Each may also belong to a Tenant.
-                  </CardDescription>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="relative">
-                    <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
-                    <Input
-                      value={orgSearch}
-                      onChange={(e) => setOrgSearch(e.target.value)}
-                      placeholder="Search organizations..."
-                      className="h-8 pl-8 text-xs w-48"
-                    />
-                  </div>
-                  <Can perm="organizations.create">
-                    <Button
-                      size="sm"
-                      className="h-8 text-xs font-semibold"
-                      onClick={() => openCreate('org')}
-                    >
-                      <Plus className="h-3.5 w-3.5 mr-1" /> Register Organization
-                    </Button>
-                  </Can>
-                </div>
+        <Card className="border-border/60 bg-card/60 backdrop-blur-md shadow-sm">
+          <CardHeader className="p-4 pb-2">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <CardTitle className="text-sm font-semibold">Organizations</CardTitle>
+                <CardDescription className="text-xs">
+                  An unlimited-depth tree — nest organizations from the top root down to the deepest
+                  child.
+                </CardDescription>
               </div>
-            </CardHeader>
-            <CardContent className="p-0">
-              {loading ? (
-                <LoadingRow />
-              ) : filteredOrgs.length === 0 ? (
-                <EmptyState
-                  icon={Building2}
-                  title={orgs.length === 0 ? 'No organizations yet' : 'No matches'}
-                  body={
-                    orgs.length === 0
-                      ? 'Register an organization to use it in Sender Webhooks.'
-                      : 'No organizations match your search.'
-                  }
-                  action={orgs.length === 0 ? () => openCreate('org') : undefined}
-                  actionLabel="Register Organization"
-                />
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Organization</TableHead>
-                      <TableHead>Code</TableHead>
-                      <TableHead>Tenant</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead className="text-right">Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {(orgSearch.trim()
-                      ? filteredOrgs.map((o) => ({ org: o, depth: 0 }))
-                      : orgTreeRows
-                    ).map(({ org: o, depth }) => (
-                      <TableRow key={o.id}>
-                        <TableCell className="font-semibold text-foreground">
-                          <div className="flex items-center" style={{ paddingLeft: depth * 20 }}>
-                            {depth > 0 && (
-                              <span className="text-muted-foreground mr-1.5 font-normal select-none">
-                                └─
-                              </span>
-                            )}
-                            {depth === 0 ? (
-                              <Building2 className="h-3.5 w-3.5 mr-1.5 text-primary shrink-0" />
-                            ) : (
-                              <Boxes className="h-3.5 w-3.5 mr-1.5 text-muted-foreground shrink-0" />
-                            )}
-                            <span>{o.name}</span>
-                          </div>
-                        </TableCell>
-                        <TableCell className="font-mono text-xs text-muted-foreground">
-                          {o.code}
-                        </TableCell>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
+                  <Input
+                    value={orgSearch}
+                    onChange={(e) => setOrgSearch(e.target.value)}
+                    placeholder="Search organizations..."
+                    className="h-8 pl-8 text-xs w-48"
+                  />
+                </div>
+                <Can perm="organizations.create">
+                  <Button
+                    size="sm"
+                    className="h-8 text-xs font-semibold"
+                    onClick={() => openCreate('org')}
+                  >
+                    <Plus className="h-3.5 w-3.5 mr-1" /> Register Organization
+                  </Button>
+                </Can>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="p-0">
+            {loading ? (
+              <LoadingRow />
+            ) : filteredOrgs.length === 0 ? (
+              <EmptyState
+                icon={Building2}
+                title={orgs.length === 0 ? 'No organizations yet' : 'No matches'}
+                body={
+                  orgs.length === 0
+                    ? 'Register an organization to use it in Sender Webhooks.'
+                    : 'No organizations match your search.'
+                }
+                action={orgs.length === 0 ? () => openCreate('org') : undefined}
+                actionLabel="Register Organization"
+              />
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Organization</TableHead>
+                    <TableHead>Code</TableHead>
+                    {isPlatform && <TableHead>Tenant</TableHead>}
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(orgSearch.trim()
+                    ? filteredOrgs.map((o) => ({ org: o, depth: 0 }))
+                    : orgTreeRows
+                  ).map(({ org: o, depth }) => (
+                    <TableRow key={o.id}>
+                      <TableCell className="font-semibold text-foreground">
+                        <div className="flex items-center" style={{ paddingLeft: depth * 20 }}>
+                          {depth > 0 && (
+                            <span className="text-muted-foreground mr-1.5 font-normal select-none">
+                              └─
+                            </span>
+                          )}
+                          {depth === 0 ? (
+                            <Building2 className="h-3.5 w-3.5 mr-1.5 text-primary shrink-0" />
+                          ) : (
+                            <Boxes className="h-3.5 w-3.5 mr-1.5 text-muted-foreground shrink-0" />
+                          )}
+                          <span>{o.name}</span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">
+                        {o.code}
+                      </TableCell>
+                      {isPlatform && (
                         <TableCell className="text-xs">
                           {o.tenantName ? (
                             <span className="text-foreground">{o.tenantName}</span>
@@ -516,22 +418,22 @@ export default function OrganizationsPage() {
                             <span className="text-muted-foreground italic">Unassigned</span>
                           )}
                         </TableCell>
-                        <TableCell>{statusBadge(o.status)}</TableCell>
-                        <TableCell className="text-right">
-                          <RowActions
-                            onEdit={() => openEditOrg(o)}
-                            onDelete={() => setDeleting({ kind: 'org', id: o.id, label: o.name })}
-                          />
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
+                      )}
+                      <TableCell>{statusBadge(o.status)}</TableCell>
+                      <TableCell className="text-right">
+                        <RowActions
+                          onEdit={() => openEditOrg(o)}
+                          onDelete={() => setDeleting({ kind: 'org', id: o.id, label: o.name })}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+      </div>
 
       {/* Create / Edit modal */}
       {modal && (
@@ -599,7 +501,7 @@ export default function OrganizationsPage() {
                 </Field>
               )}
 
-              {modal.kind === 'org' && (
+              {modal.kind === 'org' && isPlatform && (
                 <Field label="Tenant" hint="Which tenant this organization belongs to.">
                   <select
                     value={form.tenantId}
@@ -615,7 +517,8 @@ export default function OrganizationsPage() {
                   </select>
                   {tenants.length === 0 && (
                     <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1">
-                      No tenants yet — register one in the Tenants tab first.
+                      No tenants available — a tenant must be onboarded before organizations can be
+                      assigned.
                     </p>
                   )}
                 </Field>

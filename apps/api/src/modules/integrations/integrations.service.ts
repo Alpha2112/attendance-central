@@ -12,7 +12,10 @@ import { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
 import { CreateIntegrationDto } from './dto/create-integration.dto.js';
 import { UpdateIntegrationDto } from './dto/update-integration.dto.js';
+import { type TenantContext } from '../auth/auth.types.js';
+import { tenantScope, resolveWriteTenantId, activeTenantScope } from '../auth/tenant-scope.js';
 
+// Default home organization for platform-scope writes (single-tenant legacy).
 const ORG_ID = 1;
 const DEFAULT_EVENT_TYPE = 'attendance.normalized.v1';
 
@@ -78,16 +81,20 @@ export class IntegrationsService {
     };
   }
 
-  public async list(): Promise<IntegrationListItem[]> {
+  public async list(tenant?: TenantContext): Promise<IntegrationListItem[]> {
+    // Tenant isolation on i.tenant_id (backfilled by migration 014); platform
+    // scope sees every tenant's integrations.
+    const scope = tenant ? tenantScope(tenant, 'i.tenant_id') : { clause: '', params: [] };
+    const where = scope.clause ? `WHERE ${scope.clause}` : '';
     const rows = await this.db.query<any[]>(
       `SELECT i.id, i.name, i.target_type, i.endpoint_url, i.auth_type, i.status,
         (SELECT COUNT(*) FROM delivery_attempts da WHERE da.integration_id = i.id AND da.created_at >= CURDATE()) AS today_count,
         (SELECT COUNT(*) FROM delivery_attempts da WHERE da.integration_id = i.id AND da.created_at >= CURDATE() AND da.status = 'SUCCESS') AS today_success,
         (SELECT ROUND(AVG(da.latency_ms)) FROM delivery_attempts da WHERE da.integration_id = i.id AND da.latency_ms IS NOT NULL AND da.created_at >= DATE_SUB(NOW(), INTERVAL 1 DAY)) AS avg_latency
        FROM integrations i
-       WHERE i.organization_id = ?
+       ${where}
        ORDER BY i.id ASC`,
-      [ORG_ID],
+      scope.params,
     );
 
     const items: IntegrationListItem[] = [];
@@ -122,25 +129,45 @@ export class IntegrationsService {
     return types.length > 0 ? types : [DEFAULT_EVENT_TYPE];
   }
 
-  public async stats(): Promise<{
+  public async stats(tenant?: TenantContext): Promise<{
     backlog: number;
     deliveries24h: number;
     successRate: number;
     avgLatencyMs: number;
     activeEndpoints: number;
   }> {
+    // Tenant isolation: outbox_events carries organization_id (not tenant_id) and
+    // delivery_attempts only integration_id, so scope each through its parent.
+    // An unconfined platform admin (all) sees the whole platform.
+    const active = tenant ? activeTenantScope(tenant) : { all: true, tenantId: null };
+    const scopeTenantId = active.tenantId ?? -1; // fail-safe: matches no rows
+
     const backlogRows = await this.db.query<any[]>(
-      `SELECT COUNT(*) AS n FROM outbox_events WHERE status = 'PENDING'`,
+      `SELECT COUNT(*) AS n FROM outbox_events WHERE status = 'PENDING'${
+        active.all
+          ? ''
+          : ' AND organization_id IN (SELECT id FROM organizations WHERE tenant_id = ?)'
+      }`,
+      active.all ? [] : [scopeTenantId],
     );
     const deliveryRows = await this.db.query<any[]>(
       `SELECT COUNT(*) AS total,
          SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) AS success,
          ROUND(AVG(latency_ms)) AS avg_latency
-       FROM delivery_attempts WHERE created_at >= DATE_SUB(NOW(), INTERVAL 1 DAY)`,
+       FROM delivery_attempts
+       WHERE created_at >= DATE_SUB(NOW(), INTERVAL 1 DAY)${
+         active.all
+           ? ''
+           : ' AND integration_id IN (SELECT id FROM integrations WHERE tenant_id = ?)'
+       }`,
+      active.all ? [] : [scopeTenantId],
     );
+    const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
     const endpointRows = await this.db.query<any[]>(
-      `SELECT COUNT(*) AS n FROM integrations WHERE organization_id = ? AND status = 'ACTIVE'`,
-      [ORG_ID],
+      `SELECT COUNT(*) AS n FROM integrations WHERE status = 'ACTIVE'${
+        scope.clause ? ` AND ${scope.clause}` : ''
+      }`,
+      scope.params,
     );
 
     const total = Number(deliveryRows[0]?.['total'] ?? 0);
@@ -154,10 +181,13 @@ export class IntegrationsService {
     };
   }
 
-  private async getRow(id: number): Promise<Record<string, unknown>> {
+  private async getRow(id: number, tenant?: TenantContext): Promise<Record<string, unknown>> {
+    // Tenant isolation: a tenant can only load its own integrations. 404 (not
+    // 403) so existence is not revealed across tenants.
+    const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
     const rows = await this.db.query<any[]>(
-      `SELECT * FROM integrations WHERE id = ? AND organization_id = ?`,
-      [id, ORG_ID],
+      `SELECT * FROM integrations WHERE id = ?${scope.clause ? ` AND ${scope.clause}` : ''}`,
+      [id, ...scope.params],
     );
     const row = rows[0];
     if (!row) {
@@ -167,8 +197,8 @@ export class IntegrationsService {
   }
 
   /** Full detail including the derived signing material, example body, headers, and verify snippet. */
-  public async getDetail(id: number): Promise<Record<string, unknown>> {
-    const row = await this.getRow(id);
+  public async getDetail(id: number, tenant?: TenantContext): Promise<Record<string, unknown>> {
+    const row = await this.getRow(id, tenant);
     const authType = String(row['auth_type'] || 'HMAC_SHA256').toUpperCase();
     const isEd25519 = authType === 'ED25519';
     const isSigned = authType !== 'NONE';
@@ -294,19 +324,33 @@ export class IntegrationsService {
     return Object.keys(rules).length ? rules : null;
   }
 
-  public async create(dto: CreateIntegrationDto): Promise<Record<string, unknown>> {
+  public async create(
+    dto: CreateIntegrationDto,
+    tenant?: TenantContext,
+  ): Promise<Record<string, unknown>> {
     const eventTypes = (dto.eventTypes || DEFAULT_EVENT_TYPE)
       .split(',')
       .map((e) => e.trim())
       .filter(Boolean);
     const filterRules = this.buildFilterRules(dto);
 
+    // Stamp the ISOLATION tenant_id + home organization_id from the caller's
+    // context. These are distinct from payload_tenant_id/payload_organization_id,
+    // which are the identifiers the receiver matches on (left untouched).
+    // Use the caller's home organization whenever they are confined to a
+    // workspace (a true tenant, or a platform admin acting inside a tenant host —
+    // the WorkspaceContextGuard points organizationId at the workspace's org).
+    // Only an unconfined platform admin falls back to the legacy default org.
+    const orgId = tenant && !activeTenantScope(tenant).all ? tenant.organizationId : ORG_ID;
+    const writeTenantId = tenant ? resolveWriteTenantId(tenant, tenant.tenantId) : null;
+
     const res = await this.db.query<any>(
       `INSERT INTO integrations
-        (organization_id, payload_tenant_id, payload_organization_id, name, target_type, endpoint_url, auth_type, secret_reference, status, retry_limit, timeout_ms, metadata)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (organization_id, tenant_id, payload_tenant_id, payload_organization_id, name, target_type, endpoint_url, auth_type, secret_reference, status, retry_limit, timeout_ms, metadata)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        ORG_ID,
+        orgId,
+        writeTenantId,
         dto.tenantId?.trim() || null,
         dto.organizationId?.trim() || null,
         dto.name,
@@ -330,12 +374,16 @@ export class IntegrationsService {
       );
     }
 
-    return this.getDetail(newId);
+    return this.getDetail(newId, tenant);
   }
 
   /** Updates an existing integration's endpoint, signing mode, status, retry/timeout, events, filters. */
-  public async update(id: number, dto: UpdateIntegrationDto): Promise<Record<string, unknown>> {
-    await this.getRow(id);
+  public async update(
+    id: number,
+    dto: UpdateIntegrationDto,
+    tenant?: TenantContext,
+  ): Promise<Record<string, unknown>> {
+    await this.getRow(id, tenant);
 
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -355,11 +403,9 @@ export class IntegrationsService {
     if (dto.timeoutMs !== undefined) setCol('timeout_ms', dto.timeoutMs);
 
     if (sets.length > 0) {
-      params.push(id, ORG_ID);
-      await this.db.query(
-        `UPDATE integrations SET ${sets.join(', ')} WHERE id = ? AND organization_id = ?`,
-        params,
-      );
+      // Ownership already enforced by getRow(id, tenant) above.
+      params.push(id);
+      await this.db.query(`UPDATE integrations SET ${sets.join(', ')} WHERE id = ?`, params);
     }
 
     // Replace subscriptions/filters when event types or any filter field were provided.
@@ -385,15 +431,12 @@ export class IntegrationsService {
       }
     }
 
-    return this.getDetail(id);
+    return this.getDetail(id, tenant);
   }
 
-  public async remove(id: number): Promise<{ success: boolean }> {
-    await this.getRow(id);
-    await this.db.query(`DELETE FROM integrations WHERE id = ? AND organization_id = ?`, [
-      id,
-      ORG_ID,
-    ]);
+  public async remove(id: number, tenant?: TenantContext): Promise<{ success: boolean }> {
+    await this.getRow(id, tenant); // enforces tenant ownership
+    await this.db.query(`DELETE FROM integrations WHERE id = ?`, [id]);
     return { success: true };
   }
 
@@ -401,8 +444,8 @@ export class IntegrationsService {
    * Sends a signed sample webhook to the integration endpoint and records the attempt.
    * Returns the real HTTP result plus the exact signed request that was sent.
    */
-  public async testDispatch(id: number): Promise<Record<string, unknown>> {
-    const row = await this.getRow(id);
+  public async testDispatch(id: number, tenant?: TenantContext): Promise<Record<string, unknown>> {
+    const row = await this.getRow(id, tenant);
     const endpointUrl = String(row['endpoint_url']);
     const timeoutMs = Number(row['timeout_ms'] ?? 10000);
     const authType = String(row['auth_type'] || 'HMAC_SHA256').toUpperCase();
@@ -500,7 +543,12 @@ export class IntegrationsService {
     authType?: string,
     integrationId?: number,
     timeoutMs?: number,
+    tenant?: TenantContext,
   ): Promise<Record<string, unknown>> {
+    // When signing with an existing integration's key, the caller must own it.
+    if (integrationId && integrationId > 0) {
+      await this.getRow(integrationId, tenant);
+    }
     const url = (endpointUrl || '').trim();
     if (!/^https?:\/\/.+/i.test(url)) {
       return {

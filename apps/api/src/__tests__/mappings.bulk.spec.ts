@@ -53,16 +53,30 @@ describe('MappingsService — bulk validate', () => {
 
   it('accepts a valid row', async () => {
     const res = await makeService().validateBulk([
-      { rowId: 'a', externalEmployeeId: 'EMP-1', vendorUserId: '1001', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+      {
+        rowId: 'a',
+        externalEmployeeId: 'EMP-1',
+        vendorUserId: '1001',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
     ]);
-    expect(res.summary).toMatchObject({ total: 1, valid: 1, errors: 0, warnings: 0, willCreate: 1 });
+    expect(res.summary).toMatchObject({
+      total: 1,
+      valid: 1,
+      errors: 0,
+      warnings: 0,
+      willCreate: 1,
+    });
     expect(res.rows[0]?.level).toBe('valid');
     expect(res.rows[0]?.normalized.organizationId).toBe(1);
     expect(res.rows[0]?.normalized.deviceName).toBe('HQ Turnstile');
   });
 
   it('flags missing required fields as errors', async () => {
-    const res = await makeService().validateBulk([{ rowId: 'b', organizationId: 'ORG-TECHIVE', deviceId: 57 }]);
+    const res = await makeService().validateBulk([
+      { rowId: 'b', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+    ]);
     const fields = res.rows[0]?.issues.map((i) => i.field) ?? [];
     expect(res.rows[0]?.level).toBe('error');
     expect(fields).toContain('externalEmployeeId');
@@ -71,7 +85,12 @@ describe('MappingsService — bulk validate', () => {
 
   it('rejects an unknown organization', async () => {
     const res = await makeService().validateBulk([
-      { externalEmployeeId: 'EMP-2', vendorUserId: '1002', organizationId: 'ORG-NOPE', deviceId: 57 },
+      {
+        externalEmployeeId: 'EMP-2',
+        vendorUserId: '1002',
+        organizationId: 'ORG-NOPE',
+        deviceId: 57,
+      },
     ]);
     expect(res.rows[0]?.level).toBe('error');
     expect(res.rows[0]?.issues.some((i) => i.field === 'organizationId')).toBe(true);
@@ -79,15 +98,74 @@ describe('MappingsService — bulk validate', () => {
 
   it('rejects an unknown target terminal', async () => {
     const res = await makeService().validateBulk([
-      { externalEmployeeId: 'EMP-3', vendorUserId: '1003', organizationId: 'ORG-TECHIVE', deviceId: 999 },
+      {
+        externalEmployeeId: 'EMP-3',
+        vendorUserId: '1003',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 999,
+      },
     ]);
     expect(res.rows[0]?.issues.some((i) => i.field === 'deviceId')).toBe(true);
   });
 
+  describe('workspace confinement (a platform admin on a tenant host)', () => {
+    const PLATFORM_IN_WS = {
+      userId: 9,
+      organizationId: 1,
+      tenantId: 3,
+      scope: 'PLATFORM' as const,
+      workspaceTenantId: 11,
+    };
+    const PLATFORM = { userId: 9, organizationId: 1, tenantId: 3, scope: 'PLATFORM' as const };
+
+    beforeEach(() => {
+      // ORG-A belongs to the workspace (tenant 11); ORG-B to another tenant (22).
+      h.orgList.mockResolvedValue([
+        { id: 1, code: 'ORG-A', name: 'A', tenant_id: 11 },
+        { id: 2, code: 'ORG-B', name: 'B', tenant_id: 22 },
+      ]);
+      h.deviceFindAll.mockResolvedValue([
+        { id: 57, organization_id: 1, device_code: 'DEV-A', name: 'A door', tenant_id: 11 },
+      ]);
+      h.mappingFindAll.mockResolvedValue([]);
+    });
+
+    it('cannot resolve another tenant’s org while confined to a workspace', async () => {
+      const res = await makeService().validateBulk(
+        [{ externalEmployeeId: 'EMP-1', vendorUserId: '1', organizationId: 'ORG-B', deviceId: 57 }],
+        undefined,
+        PLATFORM_IN_WS,
+      );
+      expect(res.rows[0]?.level).toBe('error');
+      expect(res.rows[0]?.issues.some((i) => i.field === 'organizationId')).toBe(true);
+    });
+
+    it('an unconfined platform admin CAN resolve any tenant’s org', async () => {
+      const res = await makeService().validateBulk(
+        [{ externalEmployeeId: 'EMP-1', vendorUserId: '1', organizationId: 'ORG-B', deviceId: 57 }],
+        undefined,
+        PLATFORM,
+      );
+      expect(res.rows[0]?.normalized.organizationId).toBe(2);
+    });
+  });
+
   it('detects duplicate vendor user id on the same terminal within the file', async () => {
     const res = await makeService().validateBulk([
-      { rowId: '1', externalEmployeeId: 'EMP-A', vendorUserId: '1001', organizationId: 'ORG-TECHIVE', deviceId: 57 },
-      { rowId: '2', externalEmployeeId: 'EMP-B', vendorUserId: '1001', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+      {
+        rowId: '1',
+        externalEmployeeId: 'EMP-A',
+        vendorUserId: '1001',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
+      {
+        rowId: '2',
+        externalEmployeeId: 'EMP-B',
+        vendorUserId: '1001',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
     ]);
     expect(res.rows[0]?.level).toBe('valid');
     expect(res.rows[1]?.level).toBe('error');
@@ -96,7 +174,12 @@ describe('MappingsService — bulk validate', () => {
 
   it('warns (not errors) when a mapping already exists in the system', async () => {
     const res = await makeService().validateBulk([
-      { externalEmployeeId: 'EMP-NEW', vendorUserId: '9999', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+      {
+        externalEmployeeId: 'EMP-NEW',
+        vendorUserId: '9999',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
     ]);
     expect(res.rows[0]?.level).toBe('warning');
     expect(res.rows[0]?.willUpdate).toBe(true);
@@ -105,7 +188,13 @@ describe('MappingsService — bulk validate', () => {
 
   it('rejects an invalid status', async () => {
     const res = await makeService().validateBulk([
-      { externalEmployeeId: 'EMP-5', vendorUserId: '1005', organizationId: 'ORG-TECHIVE', deviceId: 57, status: 'PENDING' },
+      {
+        externalEmployeeId: 'EMP-5',
+        vendorUserId: '1005',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+        status: 'PENDING',
+      },
     ]);
     expect(res.rows[0]?.issues.some((i) => i.field === 'status')).toBe(true);
   });
@@ -122,7 +211,12 @@ describe('MappingsService — bulk validate', () => {
 
   it('resolves a device by code within the row organization', async () => {
     const res = await makeService().validateBulk([
-      { externalEmployeeId: 'EMP-7', vendorUserId: '1007', organizationId: 'ORG-REG', deviceCode: 'DEV-REG-01' },
+      {
+        externalEmployeeId: 'EMP-7',
+        vendorUserId: '1007',
+        organizationId: 'ORG-REG',
+        deviceCode: 'DEV-REG-01',
+      },
     ]);
     expect(res.rows[0]?.level).toBe('valid');
     expect(res.rows[0]?.normalized.deviceId).toBe(58);
@@ -140,7 +234,13 @@ describe('MappingsService — bulk import', () => {
 
   it('imports valid rows and skips error rows', async () => {
     const res = await makeService().importBulk([
-      { rowId: 'ok', externalEmployeeId: 'EMP-1', vendorUserId: '1001', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+      {
+        rowId: 'ok',
+        externalEmployeeId: 'EMP-1',
+        vendorUserId: '1001',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
       { rowId: 'bad', vendorUserId: '1002', organizationId: 'ORG-TECHIVE', deviceId: 57 }, // missing employee id
     ]);
     expect(res.summary).toMatchObject({ total: 2, imported: 1, skipped: 1, failed: 0 });
@@ -156,7 +256,13 @@ describe('MappingsService — bulk import', () => {
 
   it('marks an existing mapping as updated, not imported', async () => {
     const res = await makeService().importBulk([
-      { rowId: 'u', externalEmployeeId: 'EMP-EXIST', vendorUserId: '9999', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+      {
+        rowId: 'u',
+        externalEmployeeId: 'EMP-EXIST',
+        vendorUserId: '9999',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
     ]);
     expect(res.summary.updated).toBe(1);
     expect(res.results[0]?.status).toBe('updated');
@@ -165,7 +271,13 @@ describe('MappingsService — bulk import', () => {
   it('reports a row as failed when the repository throws', async () => {
     h.mappingCreateOrUpdate.mockRejectedValueOnce(new Error('DB down'));
     const res = await makeService().importBulk([
-      { rowId: 'f', externalEmployeeId: 'EMP-9', vendorUserId: '1009', organizationId: 'ORG-TECHIVE', deviceId: 57 },
+      {
+        rowId: 'f',
+        externalEmployeeId: 'EMP-9',
+        vendorUserId: '1009',
+        organizationId: 'ORG-TECHIVE',
+        deviceId: 57,
+      },
     ]);
     expect(res.summary.failed).toBe(1);
     expect(res.results[0]?.status).toBe('failed');

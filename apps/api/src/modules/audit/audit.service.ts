@@ -2,8 +2,11 @@ import { Injectable, Inject } from '@nestjs/common';
 import { DatabaseClient } from '@attendance/database';
 import type { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
+import { type TenantContext } from '../auth/auth.types.js';
+import { tenantScope, ownsTenantRow } from '../auth/tenant-scope.js';
 
 export interface AuditEntry {
+  tenantId?: number | null; // isolation tenant (null = untenanted / platform)
   organizationId?: number;
   actorType: string; // USER | SYSTEM | ANONYMOUS
   actorId: string; // user id or email or 'anonymous'
@@ -74,15 +77,18 @@ export class AuditService {
   }
 
   private async write(entry: AuditEntry): Promise<void> {
-    const before = entry.beforeState !== undefined ? JSON.stringify(sanitize(entry.beforeState)) : null;
-    const after = entry.afterState !== undefined ? JSON.stringify(sanitize(entry.afterState)) : null;
+    const before =
+      entry.beforeState !== undefined ? JSON.stringify(sanitize(entry.beforeState)) : null;
+    const after =
+      entry.afterState !== undefined ? JSON.stringify(sanitize(entry.afterState)) : null;
     await this.db.query(
       `INSERT INTO audit_logs (
         tenant_id, organization_id, actor_type, actor_id, actor_name, actor_role,
         action, module, description, resource_type, resource_id,
         before_state, after_state, ip_address, user_agent, correlation_id, status
-      ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
+        entry.tenantId ?? null,
         entry.organizationId ?? 1,
         entry.actorType,
         String(entry.actorId ?? 'unknown').slice(0, 100),
@@ -104,7 +110,10 @@ export class AuditService {
   }
 
   /** Filtered, paginated audit log read. */
-  public async query(q: AuditQuery): Promise<{
+  public async query(
+    q: AuditQuery,
+    tenant?: TenantContext,
+  ): Promise<{
     items: unknown[];
     total: number;
     page: number;
@@ -112,6 +121,15 @@ export class AuditService {
   }> {
     const conditions: string[] = ['1=1'];
     const params: unknown[] = [];
+
+    // Tenant isolation on audit_logs.tenant_id (backfilled by migration 014).
+    if (tenant) {
+      const scope = tenantScope(tenant, 'tenant_id');
+      if (scope.clause) {
+        conditions.push(scope.clause);
+        params.push(...scope.params);
+      }
+    }
 
     if (q.search) {
       conditions.push('(actor_id LIKE ? OR actor_name LIKE ?)');
@@ -172,19 +190,34 @@ export class AuditService {
     return { items: rows.map((r) => this.toView(r)), total, page, pageSize };
   }
 
-  public async getOne(id: number): Promise<unknown | null> {
+  public async getOne(id: number, tenant?: TenantContext): Promise<unknown | null> {
     const rows = (await this.db.query(`SELECT * FROM audit_logs WHERE id = ? LIMIT 1`, [
       id,
     ])) as Array<Record<string, unknown>>;
-    return rows[0] ? this.toView(rows[0]) : null;
+    const row = rows[0];
+    if (!row) return null;
+    // Tenant isolation: null (not found) when the entry is not in the caller's
+    // active tenant. Confines a true tenant AND a platform admin acting inside a
+    // workspace host; only an unconfined platform admin reads across tenants.
+    if (tenant && !ownsTenantRow(tenant, (row['tenant_id'] as number | null) ?? null)) {
+      return null;
+    }
+    return this.toView(row);
   }
 
   /** Distinct values for filter dropdowns (actions, modules, roles). */
-  public async facets(): Promise<{ actions: string[]; modules: string[]; roles: string[] }> {
+  public async facets(
+    tenant?: TenantContext,
+  ): Promise<{ actions: string[]; modules: string[]; roles: string[] }> {
+    // Tenant isolation: a tenant only sees filter values from its own entries;
+    // an unconfined platform admin sees every tenant's.
+    const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
     const pluck = async (col: string): Promise<string[]> => {
       try {
+        const where = `${col} IS NOT NULL${scope.clause ? ` AND ${scope.clause}` : ''}`;
         const rows = (await this.db.query(
-          `SELECT DISTINCT ${col} AS v FROM audit_logs WHERE ${col} IS NOT NULL ORDER BY ${col} ASC LIMIT 200`,
+          `SELECT DISTINCT ${col} AS v FROM audit_logs WHERE ${where} ORDER BY ${col} ASC LIMIT 200`,
+          scope.params,
         )) as Array<{ v: string }>;
         return rows.map((r) => r.v).filter(Boolean);
       } catch {

@@ -14,6 +14,9 @@ import {
   type RedeliverRowResult,
 } from './dto/recovery.dto.js';
 
+import { type TenantContext } from '../auth/auth.types.js';
+import { tenantScope, activeTenantScope } from '../auth/tenant-scope.js';
+
 export interface DeliveryFilters {
   status?: string; // delivered | failed | retrying | pending
   search?: string;
@@ -49,7 +52,11 @@ export class RecoveryService {
   // Stats
   // --------------------------------------------------------------------------
 
-  public async getStats(from?: string, to?: string): Promise<DeliveryStats> {
+  public async getStats(
+    from?: string,
+    to?: string,
+    tenant?: TenantContext,
+  ): Promise<DeliveryStats> {
     const range: string[] = [];
     const params: unknown[] = [];
     if (from) {
@@ -59,6 +66,12 @@ export class RecoveryService {
     if (to) {
       range.push('g.last_attempt_at <= ?');
       params.push(`${to} 23:59:59`);
+    }
+    // Tenant isolation: only count deliveries to the caller's own receivers.
+    const scope = tenant ? tenantScope(tenant, 'i.tenant_id') : { clause: '', params: [] };
+    if (scope.clause) {
+      range.push(scope.clause);
+      params.push(...scope.params);
     }
     const where = range.length ? `WHERE ${range.join(' AND ')}` : '';
 
@@ -86,6 +99,7 @@ export class RecoveryService {
          GROUP BY outbox_event_id, integration_id
        ) g
        JOIN delivery_attempts latest ON latest.id = g.latest_id
+       JOIN integrations i ON i.id = g.integration_id
        ${where}`,
       params,
     )) as any[];
@@ -106,12 +120,25 @@ export class RecoveryService {
   // List (per event × receiver, latest attempt)
   // --------------------------------------------------------------------------
 
-  public async listDeliveries(filters: DeliveryFilters): Promise<DeliveryListResult> {
+  public async listDeliveries(
+    filters: DeliveryFilters,
+    tenant?: TenantContext,
+  ): Promise<DeliveryListResult> {
     const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
     const offset = Math.max(filters.offset ?? 0, 0);
 
     const where: string[] = [];
     const params: unknown[] = [];
+
+    // Tenant isolation: only the caller's own receivers' deliveries (the base
+    // query already JOINs integrations i).
+    if (tenant) {
+      const scope = tenantScope(tenant, 'i.tenant_id');
+      if (scope.clause) {
+        where.push(scope.clause);
+        params.push(...scope.params);
+      }
+    }
 
     if (filters.integrationId) {
       where.push('g.integration_id = ?');
@@ -249,7 +276,23 @@ export class RecoveryService {
   // Detail (one event: payload + full attempt history across receivers)
   // --------------------------------------------------------------------------
 
-  public async getDelivery(eventId: string): Promise<DeliveryDetail> {
+  public async getDelivery(eventId: string, tenant?: TenantContext): Promise<DeliveryDetail> {
+    // Tenant isolation: the event must have at least one delivery attempt to a
+    // receiver the caller owns, otherwise it is "not found" for this tenant. This
+    // confines a true tenant AND a platform admin acting inside a workspace host;
+    // only an unconfined platform admin (full-platform scope) skips the check.
+    if (tenant && !activeTenantScope(tenant).all) {
+      const scope = tenantScope(tenant, 'i.tenant_id');
+      const ownRows = (await this.db.query<any[]>(
+        `SELECT 1 FROM delivery_attempts da JOIN integrations i ON i.id = da.integration_id
+         WHERE da.outbox_event_id = ?${scope.clause ? ` AND ${scope.clause}` : ''} LIMIT 1`,
+        [eventId, ...scope.params],
+      )) as any[];
+      if (ownRows.length === 0) {
+        throw new NotFoundException(`No delivery record found for event ${eventId}`);
+      }
+    }
+
     const outboxRows = (await this.db.query<any[]>(
       'SELECT payload, status FROM outbox_events WHERE event_id = ? LIMIT 1',
       [eventId],
@@ -329,12 +372,17 @@ export class RecoveryService {
   // Manual re-delivery
   // --------------------------------------------------------------------------
 
-  private async loadIntegration(integrationId: number): Promise<IntegrationSubscriptionDetails> {
+  private async loadIntegration(
+    integrationId: number,
+    tenant?: TenantContext,
+  ): Promise<IntegrationSubscriptionDetails> {
+    // Tenant isolation: a tenant can only resend through its own receivers.
+    const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
     const rows = (await this.db.query<any[]>(
       `SELECT id, organization_id, payload_tenant_id, payload_organization_id, name, target_type,
               endpoint_url, auth_type, secret_reference, retry_limit, timeout_ms
-       FROM integrations WHERE id = ? LIMIT 1`,
-      [integrationId],
+       FROM integrations WHERE id = ?${scope.clause ? ` AND ${scope.clause}` : ''} LIMIT 1`,
+      [integrationId, ...scope.params],
     )) as any[];
     const r = rows[0];
     if (!r) throw new NotFoundException(`Receiver (integration) ${integrationId} not found`);
@@ -354,10 +402,29 @@ export class RecoveryService {
     };
   }
 
+  /**
+   * Tenant isolation for a resend source: the event must already have a delivery
+   * attempt to a receiver the caller owns (the same ownership test the list and
+   * detail views use). This stops a tenant from resending ANOTHER tenant's punch
+   * payload to its own receiver. An unconfined platform admin (full scope) is
+   * never restricted.
+   */
+  private async eventOwnedByTenant(eventId: string, tenant?: TenantContext): Promise<boolean> {
+    if (!tenant || activeTenantScope(tenant).all) return true;
+    const scope = tenantScope(tenant, 'i.tenant_id');
+    const rows = (await this.db.query<any[]>(
+      `SELECT 1 FROM delivery_attempts da JOIN integrations i ON i.id = da.integration_id
+       WHERE da.outbox_event_id = ?${scope.clause ? ` AND ${scope.clause}` : ''} LIMIT 1`,
+      [eventId, ...scope.params],
+    )) as any[];
+    return rows.length > 0;
+  }
+
   public async redeliver(
     eventIds: string[],
     integrationId: number,
     actor: string,
+    tenant?: TenantContext,
   ): Promise<RedeliverResult> {
     const started = Date.now();
     const unique = [...new Set((eventIds || []).map((e) => String(e).trim()).filter(Boolean))];
@@ -365,7 +432,8 @@ export class RecoveryService {
     if (!integrationId)
       throw new BadRequestException('A target receiver (integrationId) is required');
 
-    const integration = await this.loadIntegration(integrationId);
+    // Enforces tenant ownership of the target receiver (404 if not in tenant).
+    const integration = await this.loadIntegration(integrationId, tenant);
 
     const results: RedeliverRowResult[] = [];
     let delivered = 0;
@@ -373,6 +441,16 @@ export class RecoveryService {
 
     for (const eventId of unique) {
       try {
+        // Isolation: never resend an event the caller's tenant does not own.
+        if (!(await this.eventOwnedByTenant(eventId, tenant))) {
+          failed++;
+          results.push({
+            eventId,
+            success: false,
+            message: 'Event not found for this tenant — cannot resend.',
+          });
+          continue;
+        }
         const evRows = (await this.db.query<any[]>(
           'SELECT payload FROM outbox_events WHERE event_id = ? LIMIT 1',
           [eventId],

@@ -1,4 +1,10 @@
-import { Injectable, Inject, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Inject,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+} from '@nestjs/common';
 import {
   DatabaseClient,
   OrganizationRepository,
@@ -7,6 +13,8 @@ import {
   type OrganizationEntity,
   type TenantEntity,
 } from '@attendance/database';
+import { type TenantContext } from '../auth/auth.types.js';
+import { activeTenantScope } from '../auth/tenant-scope.js';
 
 export interface UpsertTenantDto {
   code?: string;
@@ -68,17 +76,33 @@ export class RegistryService {
 
   // ---------------- Tenants ----------------
 
-  public async listTenants(): Promise<TenantView[]> {
+  /**
+   * Platform-only guard: tenant provisioning (create/update/delete tenants) is a
+   * super-admin operation. A tenant-scoped caller is forbidden.
+   */
+  private assertPlatform(tenant: TenantContext | undefined, action: string): void {
+    if (tenant && tenant.scope !== 'PLATFORM') {
+      throw new ForbiddenException(`Only a platform administrator can ${action}.`);
+    }
+  }
+
+  public async listTenants(tenant?: TenantContext): Promise<TenantView[]> {
     const tenants = await this.tenantRepo.list();
     const orgs = await this.orgRepo.list();
     const counts = new Map<number, number>();
     for (const o of orgs) {
       if (o.tenant_id != null) counts.set(o.tenant_id, (counts.get(o.tenant_id) ?? 0) + 1);
     }
-    return tenants.map((t) => this.toTenantView(t, counts.get(t.id) ?? 0));
+    // Tenant isolation: inside a workspace (a true tenant, or a platform admin
+    // confined to a workspace host) only that tenant is listed; an unconfined
+    // platform admin sees all.
+    const active = tenant ? activeTenantScope(tenant) : { all: true, tenantId: null };
+    const visible = active.all ? tenants : tenants.filter((t) => t.id === active.tenantId);
+    return visible.map((t) => this.toTenantView(t, counts.get(t.id) ?? 0));
   }
 
-  public async createTenant(dto: UpsertTenantDto): Promise<TenantView> {
+  public async createTenant(dto: UpsertTenantDto, tenant?: TenantContext): Promise<TenantView> {
+    this.assertPlatform(tenant, 'create tenants');
     const code = this.requireCode(dto.code, 'Tenant code');
     const name = this.requireName(dto.name, 'Tenant name');
     if (await this.tenantRepo.findByCode(code)) {
@@ -89,7 +113,12 @@ export class RegistryService {
     return this.toTenantView(created!, 0);
   }
 
-  public async updateTenant(id: number, dto: UpsertTenantDto): Promise<TenantView> {
+  public async updateTenant(
+    id: number,
+    dto: UpsertTenantDto,
+    tenant?: TenantContext,
+  ): Promise<TenantView> {
+    this.assertPlatform(tenant, 'modify tenants');
     const existing = await this.tenantRepo.findById(id);
     if (!existing) throw new NotFoundException(`Tenant ${id} not found`);
     if (dto.code !== undefined) {
@@ -107,7 +136,8 @@ export class RegistryService {
     return this.toTenantView(updated!, count);
   }
 
-  public async deleteTenant(id: number): Promise<void> {
+  public async deleteTenant(id: number, tenant?: TenantContext): Promise<void> {
+    this.assertPlatform(tenant, 'delete tenants');
     const existing = await this.tenantRepo.findById(id);
     if (!existing) throw new NotFoundException(`Tenant ${id} not found`);
     const count = await this.tenantRepo.organizationCount(id);
@@ -119,35 +149,135 @@ export class RegistryService {
     await this.tenantRepo.delete(id);
   }
 
+  // ---------------- Tenant self-profile (Phase 2) ----------------
+
+  /** The caller's own tenant profile (name, code, contact, status + org count). */
+  public async getTenantProfile(ctx: TenantContext): Promise<Record<string, unknown>> {
+    const tenantId = this.activeProfileTenantId(ctx);
+    if (tenantId == null) throw new NotFoundException('No tenant is associated with your account.');
+    const rows = (await this.db.query(
+      'SELECT id, code, name, contact_email, status, created_at FROM tenants WHERE id = ? LIMIT 1',
+      [tenantId],
+    )) as Array<Record<string, unknown>>;
+    const t = rows[0];
+    if (!t) throw new NotFoundException('Tenant not found.');
+    const count = await this.tenantRepo.organizationCount(tenantId);
+    return {
+      id: t['id'],
+      code: t['code'],
+      name: t['name'],
+      contactEmail: t['contact_email'] ?? null,
+      status: t['status'],
+      organizationCount: count,
+      createdAt: t['created_at'],
+    };
+  }
+
+  /**
+   * A tenant admin edits their OWN tenant's display name and contact email. Code
+   * and status remain platform-controlled, so they are never editable here.
+   */
+  public async updateTenantProfile(
+    ctx: TenantContext,
+    dto: { name?: string; contactEmail?: string | null },
+  ): Promise<Record<string, unknown>> {
+    const tenantId = this.activeProfileTenantId(ctx);
+    if (tenantId == null) throw new NotFoundException('No tenant is associated with your account.');
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (dto.name !== undefined) {
+      sets.push('name = ?');
+      params.push(this.requireName(dto.name, 'Tenant name'));
+    }
+    if (dto.contactEmail !== undefined) {
+      const email = (dto.contactEmail ?? '').trim();
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new BadRequestException('Contact email must be a valid email address.');
+      }
+      sets.push('contact_email = ?');
+      params.push(email || null);
+    }
+    if (sets.length > 0) {
+      params.push(tenantId);
+      await this.db.query(`UPDATE tenants SET ${sets.join(', ')} WHERE id = ?`, params);
+    }
+    return this.getTenantProfile(ctx);
+  }
+
+  /**
+   * The tenant whose self-service profile the caller is viewing/editing: the
+   * ACTIVE tenant (so a platform admin on a tenant workspace host manages THAT
+   * workspace), falling back to the caller's home tenant for an unconfined
+   * platform admin. A true tenant always resolves to its own tenant.
+   */
+  private activeProfileTenantId(ctx: TenantContext): number | null {
+    const active = activeTenantScope(ctx);
+    return active.all ? ctx.tenantId : active.tenantId;
+  }
+
   // ---------------- Organizations ----------------
 
-  public async listOrganizations(tenantId?: number): Promise<OrganizationView[]> {
-    const orgs = tenantId ? await this.orgRepo.listByTenant(tenantId) : await this.orgRepo.list();
+  public async listOrganizations(
+    tenantId?: number,
+    tenant?: TenantContext,
+  ): Promise<OrganizationView[]> {
+    // Tenant isolation: inside a workspace (a tenant user, or a platform admin
+    // confined to a workspace host) you only ever list that tenant's
+    // organizations, regardless of the requested tenantId filter. An unconfined
+    // platform admin may filter by the requested tenantId (or see all).
+    const active = tenant ? activeTenantScope(tenant) : { all: true, tenantId: null };
+    const effectiveTenantId = active.all ? tenantId : (active.tenantId ?? -1);
+    const orgs = effectiveTenantId
+      ? await this.orgRepo.listByTenant(effectiveTenantId)
+      : await this.orgRepo.list();
     const tenants = await this.tenantRepo.list();
     const tenantById = new Map<number, TenantEntity>(tenants.map((t) => [t.id, t]));
     // Resolve parent names from the FULL org set (a child's parent may sit
     // outside a tenant-filtered subset, or carry a different tenant).
-    const allOrgs = tenantId ? await this.orgRepo.list() : orgs;
+    const allOrgs = effectiveTenantId ? await this.orgRepo.list() : orgs;
     const orgById = new Map<number, OrganizationEntity>(allOrgs.map((o) => [o.id, o]));
     return orgs.map((o) =>
       this.toOrgView(
         o,
-        o.tenant_id != null ? tenantById.get(o.tenant_id) ?? null : null,
-        o.parent_id != null ? orgById.get(o.parent_id) ?? null : null,
+        o.tenant_id != null ? (tenantById.get(o.tenant_id) ?? null) : null,
+        o.parent_id != null ? (orgById.get(o.parent_id) ?? null) : null,
       ),
     );
   }
 
-  public async createOrganization(dto: UpsertOrganizationDto): Promise<OrganizationView> {
+  /** Throws 404 when a tenant-scoped caller does not own the organization. */
+  private assertOrgInTenant(org: OrganizationEntity, ctx?: TenantContext): void {
+    if (!ctx) return;
+    const active = activeTenantScope(ctx);
+    if (active.all) return;
+    if (active.tenantId == null || Number(org.tenant_id) !== active.tenantId) {
+      throw new NotFoundException(`Organization ${org.id} not found`);
+    }
+  }
+
+  public async createOrganization(
+    dto: UpsertOrganizationDto,
+    ctx?: TenantContext,
+  ): Promise<OrganizationView> {
     const code = this.requireCode(dto.code, 'Organization code');
     const name = this.requireName(dto.name, 'Organization name');
     if (await this.orgRepo.findByCode(code)) {
       throw new BadRequestException(`An organization with code "${code}" already exists.`);
     }
+    // Tenant isolation: inside a tenant workspace the org is created in it (a
+    // tenant user, or a platform admin confined to the workspace).
+    if (ctx) {
+      const active = activeTenantScope(ctx);
+      if (!active.all) dto.tenantId = active.tenantId;
+    }
     const tenant = await this.resolveTenant(dto.tenantId);
     // A brand-new org has no descendants yet, so the only check on its parent is
     // that it exists (no cycle is possible on create).
     const parent = await this.resolveParent(dto.parentId, null);
+    // A parent must live in the same tenant (prevents grafting across tenants).
+    // assertOrgInTenant confines a true tenant AND a workspace-confined platform
+    // admin; an unconfined platform admin passes through.
+    if (parent) this.assertOrgInTenant(parent, ctx);
     const id = await this.orgRepo.create({
       code,
       name,
@@ -160,9 +290,19 @@ export class RegistryService {
     return this.toOrgView(created!, tenant, parent);
   }
 
-  public async updateOrganization(id: number, dto: UpsertOrganizationDto): Promise<OrganizationView> {
+  public async updateOrganization(
+    id: number,
+    dto: UpsertOrganizationDto,
+    ctx?: TenantContext,
+  ): Promise<OrganizationView> {
     const existing = await this.orgRepo.findById(id);
     if (!existing) throw new NotFoundException(`Organization ${id} not found`);
+    // Tenant isolation: must own the org, and cannot move it to another tenant.
+    this.assertOrgInTenant(existing, ctx);
+    if (ctx) {
+      const active = activeTenantScope(ctx);
+      if (!active.all) dto.tenantId = active.tenantId;
+    }
     if (dto.code !== undefined) {
       const code = this.requireCode(dto.code, 'Organization code');
       const clash = await this.orgRepo.findByCode(code);
@@ -180,6 +320,7 @@ export class RegistryService {
     let parent: OrganizationEntity | null = null;
     if (dto.parentId !== undefined) {
       parent = await this.resolveParent(dto.parentId, id);
+      if (parent) this.assertOrgInTenant(parent, ctx);
       dto.parentId = parent?.id ?? null;
     }
     await this.orgRepo.update(id, dto);
@@ -199,9 +340,10 @@ export class RegistryService {
     return this.toOrgView(updated!, finalTenant, finalParent);
   }
 
-  public async deleteOrganization(id: number): Promise<void> {
+  public async deleteOrganization(id: number, ctx?: TenantContext): Promise<void> {
     const existing = await this.orgRepo.findById(id);
     if (!existing) throw new NotFoundException(`Organization ${id} not found`);
+    this.assertOrgInTenant(existing, ctx);
 
     // Employee mappings are protected by a RESTRICT foreign key, so the DB would
     // reject the delete with a generic 500. Surface a clear 400 instead.
@@ -274,7 +416,9 @@ export class RegistryService {
     const v = (code ?? '').trim();
     if (!v) throw new BadRequestException(`${label} is required.`);
     if (!CODE_RE.test(v)) {
-      throw new BadRequestException(`${label} may only contain letters, numbers, hyphens and underscores.`);
+      throw new BadRequestException(
+        `${label} may only contain letters, numbers, hyphens and underscores.`,
+      );
     }
     if (v.length > 100) throw new BadRequestException(`${label} is too long.`);
     return v;

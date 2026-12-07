@@ -1,7 +1,8 @@
 import { Controller, Get, Param, Query, Inject } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { AuditService } from './audit.service.js';
-import { RequirePermissions } from '../auth/decorators.js';
+import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
+import { type TenantContext } from '../auth/auth.types.js';
 
 @ApiTags('audit')
 @ApiBearerAuth()
@@ -13,6 +14,7 @@ export class AuditController {
   @RequirePermissions('audit.view')
   @ApiOperation({ summary: 'Query audit logs with filters + pagination' })
   public list(
+    @CurrentTenant() tenant: TenantContext,
     @Query('search') search?: string,
     @Query('action') action?: string,
     @Query('module') module?: string,
@@ -25,32 +27,35 @@ export class AuditController {
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
   ) {
-    return this.audit.query({
-      search,
-      action,
-      module,
-      status,
-      role,
-      ip,
-      dateFrom,
-      dateTo,
-      sort: sort === 'asc' ? 'asc' : 'desc',
-      page: page ? Number(page) : 1,
-      pageSize: pageSize ? Number(pageSize) : 25,
-    });
+    return this.audit.query(
+      {
+        search,
+        action,
+        module,
+        status,
+        role,
+        ip,
+        dateFrom,
+        dateTo,
+        sort: sort === 'asc' ? 'asc' : 'desc',
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 25,
+      },
+      tenant,
+    );
   }
 
   @Get('facets')
   @RequirePermissions('audit.view')
   @ApiOperation({ summary: 'Distinct filter values (actions, modules, roles)' })
-  public facets() {
-    return this.audit.facets();
+  public facets(@CurrentTenant() tenant: TenantContext) {
+    return this.audit.facets(tenant);
   }
 
   @Get(':id')
   @RequirePermissions('audit.view')
   @ApiOperation({ summary: 'Single audit log entry' })
-  public getOne(@Param('id') id: string) {
-    return this.audit.getOne(Number(id));
+  public getOne(@Param('id') id: string, @CurrentTenant() tenant: TenantContext) {
+    return this.audit.getOne(Number(id), tenant);
   }
 }

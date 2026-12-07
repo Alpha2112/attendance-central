@@ -1,0 +1,75 @@
+import {
+  Controller,
+  Get,
+  Post,
+  Param,
+  Body,
+  Inject,
+  ParseIntPipe,
+  HttpCode,
+  HttpStatus,
+} from '@nestjs/common';
+import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { PaymentsService, type InitiatePaymentDto } from './payments.service.js';
+import { Public, CurrentUser } from '../auth/decorators.js';
+import { type AuthUser } from '../auth/auth.types.js';
+
+@ApiTags('Billing & Payments')
+@ApiBearerAuth()
+@Controller(['payments', 'api/v1/payments'])
+export class PaymentsController {
+  constructor(@Inject(PaymentsService) private readonly service: PaymentsService) {}
+
+  @Get('providers')
+  @ApiOperation({ summary: 'Available payment methods' })
+  public providers() {
+    return this.service.listProviders();
+  }
+
+  @Post('initiate')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Start a checkout for the caller tenant' })
+  public initiate(@Body() dto: InitiatePaymentDto, @CurrentUser() user: AuthUser) {
+    return this.service.initiate(user, dto);
+  }
+
+  @Get('me')
+  @ApiOperation({ summary: "The caller tenant's billing history (payments + invoices)" })
+  public me(@CurrentUser() user: AuthUser) {
+    return this.service.myHistory(user);
+  }
+
+  @Get('tenant/:tenantId')
+  @ApiOperation({ summary: "A tenant's billing history (platform)" })
+  public tenantHistory(
+    @Param('tenantId', ParseIntPipe) tenantId: number,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.service.tenantHistory(user, tenantId);
+  }
+
+  @Get(':txRef/status')
+  @ApiOperation({ summary: 'Poll a payment status' })
+  public status(@Param('txRef') txRef: string, @CurrentUser() user: AuthUser) {
+    return this.service.status(user, txRef);
+  }
+
+  @Post(':txRef/confirm')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Complete a SIMULATED payment (success|fail)' })
+  public confirm(
+    @Param('txRef') txRef: string,
+    @Body() dto: { outcome?: 'success' | 'fail' },
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.service.confirmSimulated(user, txRef, dto?.outcome === 'fail' ? 'fail' : 'success');
+  }
+
+  @Post('webhook/:provider')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Payment provider webhook (real gateways; no-op while simulated)' })
+  public webhook(@Param('provider') provider: string, @Body() body: unknown) {
+    return this.service.handleWebhook(provider, {}, JSON.stringify(body ?? {}));
+  }
+}

@@ -60,10 +60,24 @@ export default function SettingsPage() {
   }, [load]);
 
   const deps = health?.dependencies;
-  const online = deps ? ['database', 'redis', 'kafka'].filter((k) => deps[k as keyof typeof deps]?.status === 'up').length : 0;
+  const online = deps
+    ? ['database', 'redis', 'kafka'].filter((k) => deps[k as keyof typeof deps]?.status === 'up')
+        .length
+    : 0;
   const gatewayLabel =
-    health?.status === 'error' ? 'Down' : health?.status === 'degraded' ? 'Degraded' : health ? 'Healthy' : '—';
-  const gatewayType = health?.status === 'error' ? 'negative' : health?.status === 'degraded' ? 'neutral' : 'positive';
+    health?.status === 'error'
+      ? 'Down'
+      : health?.status === 'degraded'
+        ? 'Degraded'
+        : health
+          ? 'Healthy'
+          : '—';
+  const gatewayType =
+    health?.status === 'error'
+      ? 'negative'
+      : health?.status === 'degraded'
+        ? 'neutral'
+        : 'positive';
 
   const services = [
     {
@@ -95,11 +109,14 @@ export default function SettingsPage() {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-border pb-3">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <Badge variant="outline" className="text-xs font-semibold px-2 py-0.5 bg-muted/60 text-muted-foreground">
+            <Badge
+              variant="outline"
+              className="text-xs font-semibold px-2 py-0.5 bg-muted/60 text-muted-foreground"
+            >
               Configuration &amp; Middleware
             </Badge>
             <Badge variant="outline" className="text-xs font-mono text-muted-foreground">
-              ORG-TECHIVE
+              PLATFORM
             </Badge>
           </div>
           <h1 className="text-xl md:text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
@@ -110,7 +127,13 @@ export default function SettingsPage() {
             Live middleware status, cluster topology, and platform security policies.
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading} className="font-medium">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void load()}
+          disabled={loading}
+          className="font-medium"
+        >
           <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
         </Button>
@@ -191,7 +214,9 @@ export default function SettingsPage() {
                     {loading && !health ? '…' : up ? 'HEALTHY' : 'DOWN'}
                   </Badge>
                 </div>
-                <CardDescription className="text-[11px] text-muted-foreground">{s.role}</CardDescription>
+                <CardDescription className="text-[11px] text-muted-foreground">
+                  {s.role}
+                </CardDescription>
               </CardHeader>
               <CardContent className="p-3.5 pt-2.5 space-y-1.5 text-xs">
                 {rows.map((row, idx) => (
@@ -232,8 +257,8 @@ export default function SettingsPage() {
             <div>
               <div className="font-semibold text-foreground">Password hashing</div>
               <div className="text-muted-foreground text-[11px] mt-0.5 leading-relaxed">
-                User passwords are stored as salted <span className="font-mono">scrypt</span> hashes — never in
-                plaintext.
+                User passwords are stored as salted <span className="font-mono">scrypt</span> hashes
+                — never in plaintext.
               </div>
             </div>
           </div>
@@ -242,8 +267,8 @@ export default function SettingsPage() {
             <div>
               <div className="font-semibold text-foreground">Secret handling</div>
               <div className="text-muted-foreground text-[11px] mt-0.5 leading-relaxed">
-                Device credentials and webhook secrets come from environment config and are redacted from
-                audit logs and API responses.
+                Device credentials and webhook secrets come from environment config and are redacted
+                from audit logs and API responses.
               </div>
             </div>
           </div>

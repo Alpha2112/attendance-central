@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { useAuth } from '@/lib/auth';
 import Link from 'next/link';
 import {
   Cpu,
@@ -88,6 +89,9 @@ interface RawDeviceApi {
 }
 
 export default function DevicesPage() {
+  const { user } = useAuth();
+  // The active workspace label (tenant subdomain) — not a hardcoded org.
+  const workspaceLabel = user?.tenantSubdomain ? user.tenantSubdomain.toUpperCase() : 'WORKSPACE';
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
@@ -585,7 +589,7 @@ export default function DevicesPage() {
               Hardware Fleet
             </Badge>
             <Badge variant="outline" className="text-xs font-mono text-muted-foreground">
-              ORG-TECHIVE
+              {workspaceLabel}
             </Badge>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">

@@ -17,6 +17,8 @@ import {
 } from '@attendance/database';
 import { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
+import { type TenantContext } from '../auth/auth.types.js';
+import { ownsTenantRow, activeTenantScope, assertTenantOwnership } from '../auth/tenant-scope.js';
 import {
   generateEventFingerprint,
   normalizePunchType,
@@ -86,9 +88,12 @@ export class ManualSyncService {
     from: string,
     to: string,
     requestedBy: string,
+    tenant?: TenantContext,
   ): Promise<ManualSyncFetchResult> {
     const { fromDate, toDate } = this.validateRange(from, to);
     const device = await this.resolveDevice(deviceIdOrCode);
+    // Tenant isolation: you may only sync a terminal in your own workspace.
+    if (tenant) assertTenantOwnership(tenant, device.tenant_id, 'Device not found in your workspace');
     const vendor = (device.vendor || '').toUpperCase();
 
     const jobId = await this.syncRepo.createJob({
@@ -160,11 +165,14 @@ export class ManualSyncService {
     jobId: number,
     rows: ManualSyncCommitRowDto[],
     requestedBy: string,
+    tenant?: TenantContext,
   ): Promise<ManualSyncCommitResult> {
     const started = Date.now();
     const job = await this.syncRepo.findJobById(jobId);
     if (!job) throw new NotFoundException(`Sync job ${jobId} not found`);
     const device = await this.deviceRepo.findById(job.device_id);
+    // Tenant isolation: you may only commit a job for a terminal in your workspace.
+    if (tenant) assertTenantOwnership(tenant, device?.tenant_id, `Sync job ${jobId} not found`);
     if (!device) throw new NotFoundException(`Device ${job.device_id} not found`);
 
     const results: ManualSyncCommitResult['results'] = [];
@@ -224,11 +232,14 @@ export class ManualSyncService {
     };
   }
 
-  public async listJobs(filters?: {
-    deviceId?: number;
-    status?: string;
-    limit?: number;
-  }): Promise<Array<Record<string, unknown>>> {
+  public async listJobs(
+    filters?: {
+      deviceId?: number;
+      status?: string;
+      limit?: number;
+    },
+    tenant?: TenantContext,
+  ): Promise<Array<Record<string, unknown>>> {
     const jobs = await this.syncRepo.listJobs({ ...filters, jobType: 'MANUAL' });
     const deviceById = new Map<number, DeviceEntity>();
     for (const j of jobs) {
@@ -237,7 +248,12 @@ export class ManualSyncService {
         if (d) deviceById.set(j.device_id, d);
       }
     }
-    return jobs.map((j) => {
+    // Tenant isolation: a sync job belongs to the tenant that owns its device.
+    const visibleJobs =
+      !tenant || activeTenantScope(tenant).all
+        ? jobs
+        : jobs.filter((j) => ownsTenantRow(tenant, deviceById.get(j.device_id)?.tenant_id));
+    return visibleJobs.map((j) => {
       const d = deviceById.get(j.device_id);
       const durationMs =
         j.started_at && j.completed_at
@@ -614,11 +630,12 @@ export class ManualSyncService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const rawLogRes = await this.db.query<any>(
       `INSERT INTO raw_punch_logs (
-        event_date, organization_id, device_id, vendor, vendor_event_id,
+        event_date, tenant_id, organization_id, device_id, vendor, vendor_event_id,
         vendor_user_id, device_time, received_at, raw_payload, payload_hash, normalization_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
       [
         eventDate,
+        device.tenant_id,
         device.organization_id,
         device.id,
         device.vendor,
@@ -655,6 +672,7 @@ export class ManualSyncService {
       const r = await this.attendanceRepo.insertIdempotent(
         {
           eventDate,
+          tenantId: device.tenant_id ?? undefined,
           organizationId: device.organization_id,
           employeeId: externalEmployeeId,
           deviceId: device.id,

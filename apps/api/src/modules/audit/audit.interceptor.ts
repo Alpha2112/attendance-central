@@ -1,14 +1,10 @@
-import {
-  Injectable,
-  NestInterceptor,
-  ExecutionContext,
-  CallHandler,
-  Inject,
-} from '@nestjs/common';
+import { Injectable, NestInterceptor, ExecutionContext, CallHandler, Inject } from '@nestjs/common';
 import { Observable, tap } from 'rxjs';
 import { randomUUID } from 'node:crypto';
 import { AuditService } from './audit.service.js';
 import { type AuthUser } from '../auth/auth.types.js';
+import { toTenantContext } from '../auth/decorators.js';
+import { resolveWriteTenantId } from '../auth/tenant-scope.js';
 
 interface ReqLike {
   method: string;
@@ -78,7 +74,10 @@ export class AuditInterceptor implements NestInterceptor {
     }
 
     const rawPath = (req.url || req.originalUrl || req.routerPath || '').split('?')[0] ?? '';
-    const segments = rawPath.replace(/^\/+(api\/v1\/)?/, '').split('/').filter(Boolean);
+    const segments = rawPath
+      .replace(/^\/+(api\/v1\/)?/, '')
+      .split('/')
+      .filter(Boolean);
     const resource = segments[0] || '';
     if (SKIP_RESOURCES.has(resource) || !resource) {
       return next.handle();
@@ -100,8 +99,15 @@ export class AuditInterceptor implements NestInterceptor {
     const user = req.user as AuthUser;
     const submitted = method === 'DELETE' ? undefined : req.body;
 
+    // Stamp the entry with the actor's ACTIVE tenant + organization so the audit
+    // trail is isolated per tenant/workspace (a platform admin acting inside a
+    // workspace host is attributed to that workspace, not to their home org).
+    const tctx = toTenantContext(user);
+    const tenantId = resolveWriteTenantId(tctx, tctx.tenantId);
+
     const base = {
-      organizationId: 1,
+      tenantId,
+      organizationId: user.organizationId ?? 1,
       actorType: 'USER',
       actorId: String(user.id),
       actorName: user.fullName || user.email,

@@ -26,7 +26,8 @@ function ctxFrom(req: ReqLike): AuthContext {
   return {
     ip: req.ip || (xff ? xff.split(',')[0]?.trim() : null) || null,
     userAgent: typeof h['user-agent'] === 'string' ? (h['user-agent'] as string) : null,
-    correlationId: typeof h['x-correlation-id'] === 'string' ? (h['x-correlation-id'] as string) : null,
+    correlationId:
+      typeof h['x-correlation-id'] === 'string' ? (h['x-correlation-id'] as string) : null,
   };
 }
 
@@ -54,6 +55,23 @@ export class AuthController {
     return user;
   }
 
+  @Post('handoff')
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Issue a cross-subdomain sign-in handoff ticket + destination' })
+  public handoff(@CurrentUser() user: AuthUser) {
+    return this.authService.issueHandoff(user);
+  }
+
+  @Public()
+  @Post('handoff/exchange')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Exchange a handoff ticket for a session on this host' })
+  public async handoffExchange(@Body() dto: { ticket?: string }) {
+    if (!dto?.ticket) throw new BadRequestException('A handoff ticket is required.');
+    return this.authService.exchangeHandoff(dto.ticket);
+  }
+
   @Post('logout')
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
@@ -75,7 +93,12 @@ export class AuthController {
     if (!dto?.currentPassword || !dto?.newPassword) {
       throw new BadRequestException('Current and new password are required.');
     }
-    await this.authService.changePassword(user.id, dto.currentPassword, dto.newPassword, ctxFrom(req));
+    await this.authService.changePassword(
+      user.id,
+      dto.currentPassword,
+      dto.newPassword,
+      ctxFrom(req),
+    );
     return { success: true };
   }
 }

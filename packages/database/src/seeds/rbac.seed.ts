@@ -75,6 +75,22 @@ const PERMISSIONS: PermDef[] = [
   { code: 'tenants.create', name: 'Create Tenant', description: 'Register a new tenant.', module: 'Outbound & Telemetry', page: 'Organizations & Tenants', action: 'create' },
   { code: 'tenants.edit', name: 'Edit Tenant', description: 'Edit a tenant.', module: 'Outbound & Telemetry', page: 'Organizations & Tenants', action: 'edit' },
   { code: 'tenants.delete', name: 'Delete Tenant', description: 'Delete a tenant.', module: 'Outbound & Telemetry', page: 'Organizations & Tenants', action: 'delete' },
+  { code: 'tenants.provision', name: 'Provision Tenant', description: 'Provision a new tenant with its initial admin (platform admin console).', module: 'Platform Administration', page: 'Tenant Management', action: 'create' },
+  { code: 'tenants.verify', name: 'Verify Tenant', description: 'Verify or reject a tenant, including direct super-admin verification.', module: 'Platform Administration', page: 'Tenant Management', action: 'approve' },
+  { code: 'tenants.suspend', name: 'Suspend Tenant', description: 'Suspend, reactivate or archive a tenant.', module: 'Platform Administration', page: 'Tenant Management', action: 'suspend' },
+  { code: 'tenants.manage', name: 'Manage Tenants', description: 'View the tenant management console and tenant details.', module: 'Platform Administration', page: 'Tenant Management', action: 'view' },
+  { code: 'plans.view', name: 'View Plans', description: 'View subscription plans.', module: 'Platform Administration', page: 'Subscription Plans', action: 'view' },
+  { code: 'plans.create', name: 'Create Plan', description: 'Create a subscription plan.', module: 'Platform Administration', page: 'Subscription Plans', action: 'create' },
+  { code: 'plans.edit', name: 'Edit Plan', description: 'Edit a subscription plan.', module: 'Platform Administration', page: 'Subscription Plans', action: 'edit' },
+  { code: 'plans.delete', name: 'Delete Plan', description: 'Archive or delete a subscription plan.', module: 'Platform Administration', page: 'Subscription Plans', action: 'delete' },
+  { code: 'subscriptions.manage', name: 'Manage Subscriptions', description: 'Assign, change, extend or cancel tenant subscriptions.', module: 'Platform Administration', page: 'Tenant Management', action: 'manage' },
+
+  // Super-Admin Platform (Phase 6) — global oversight (platform-only)
+  { code: 'platform.analytics', name: 'View Platform Analytics', description: 'View platform-wide revenue, growth and subscription analytics.', module: 'Platform Administration', page: 'Platform Analytics', action: 'view' },
+  { code: 'platform.audit', name: 'View Platform Audit Log', description: 'View the cross-tenant platform audit log.', module: 'Platform Administration', page: 'Platform Audit Log', action: 'view' },
+  { code: 'platform.health', name: 'View System Health', description: 'View platform-wide system and integration health.', module: 'Platform Administration', page: 'System Health', action: 'view' },
+  { code: 'platform.settings', name: 'Manage Platform Settings', description: 'View and change global platform settings.', module: 'Platform Administration', page: 'Platform Settings', action: 'manage' },
+  { code: 'platform.impersonate', name: 'Impersonate Tenant', description: 'Start a read-only "view as tenant" support session.', module: 'Platform Administration', page: 'Tenant Management', action: 'impersonate' },
 
   // Integrations & Outbox
   { code: 'integrations.view', name: 'View Integrations', description: 'View webhook integrations and the outbox.', module: 'Outbound & Telemetry', page: 'Integrations & Outbox', action: 'view' },
@@ -139,10 +155,45 @@ const ROLES: RoleDef[] = [
       !['roles.create', 'roles.edit', 'roles.delete', 'roles.assign_permissions'].includes(p.code),
   },
   {
+    code: 'TENANT_ADMIN',
+    name: 'Tenant Admin',
+    description:
+      'Administers a single tenant: its organizations, users, roles, devices, mappings, integrations, recovery and sync. Manages its own tenant-scoped roles (with tenant-level permissions only). Excludes platform operations (tenant provisioning, infrastructure settings).',
+    match: (p) =>
+      ![
+        // Tenant provisioning / management is a platform (super-admin) operation.
+        'tenants.create',
+        'tenants.edit',
+        'tenants.delete',
+        'tenants.provision',
+        'tenants.verify',
+        'tenants.suspend',
+        'tenants.manage',
+        // Subscription plan administration is platform-only.
+        'plans.view',
+        'plans.create',
+        'plans.edit',
+        'plans.delete',
+        'subscriptions.manage',
+        // Super-Admin Platform (Phase 6) oversight is platform-only.
+        'platform.analytics',
+        'platform.audit',
+        'platform.health',
+        'platform.settings',
+        'platform.impersonate',
+        // Infrastructure settings are platform-only.
+        'settings.view',
+      ].includes(p.code),
+  },
+  {
     code: 'VIEWER',
     name: 'Viewer',
     description: 'Read-only access to operational pages (excludes user & role administration).',
-    match: (p) => p.action === 'view' && p.module !== 'Access Control',
+    // Platform oversight is super-admin only, never read-only viewers.
+    match: (p) =>
+      p.action === 'view' &&
+      p.module !== 'Access Control' &&
+      !p.code.startsWith('platform.'),
   },
 ];
 
@@ -218,13 +269,19 @@ async function main(): Promise<void> {
     } else {
       const passwordHash = await hashPassword(SUPERADMIN_PASSWORD);
       const res = await client.query<ResultSetHeader>(
-        `INSERT INTO users (organization_id, email, password_hash, full_name, status, must_change_password)
-         VALUES (1, ?, ?, ?, 'ACTIVE', ?)`,
+        `INSERT INTO users (organization_id, email, password_hash, full_name, status, email_verified_at, must_change_password)
+         VALUES (1, ?, ?, ?, 'ACTIVE', NOW(6), ?)`,
         [SUPERADMIN_EMAIL, passwordHash, SUPERADMIN_NAME, FORCE_PASSWORD_CHANGE ? 1 : 0],
       );
       userId = res.insertId;
       logger.info(`Created super-admin ${SUPERADMIN_EMAIL} (id=${userId}).`);
     }
+
+    // The super-admin is always considered verified (Phase 2 login gate).
+    await client.query(
+      'UPDATE users SET email_verified_at = COALESCE(email_verified_at, NOW(6)) WHERE id = ?',
+      [userId],
+    );
 
     await client.query('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)', [
       userId,

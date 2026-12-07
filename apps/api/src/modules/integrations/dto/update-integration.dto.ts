@@ -11,10 +11,16 @@ export class UpdateIntegrationDto {
   @ApiPropertyOptional({ example: 'https://hrms.example.com/api/v1/attendance/events' })
   endpointUrl?: string;
 
-  @ApiPropertyOptional({ example: 'ORG-TECHIVE', description: 'Organization id injected into delivered payloads (blank = event org).' })
+  @ApiPropertyOptional({
+    example: 'ORG-TECHIVE',
+    description: 'Organization id injected into delivered payloads (blank = event org).',
+  })
   organizationId?: string;
 
-  @ApiPropertyOptional({ example: 'TENANT-XYZ', description: 'Tenant id injected into delivered payloads (blank = omitted).' })
+  @ApiPropertyOptional({
+    example: 'TENANT-XYZ',
+    description: 'Tenant id injected into delivered payloads (blank = omitted).',
+  })
   tenantId?: string;
 
   @ApiPropertyOptional({ enum: ['HMAC_SHA256', 'ED25519', 'NONE'] })

@@ -10,12 +10,15 @@ export interface AuthUser {
   mustChangePassword: boolean;
   roles: string[];
   permissions: string[];
+  scope?: 'PLATFORM' | 'TENANT';
+  tenantSubdomain?: string | null;
 }
 
 interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
+  adoptSession: (token: string, user: AuthUser) => void;
   logout: () => void;
   refresh: () => Promise<void>;
   can: (permission: string) => boolean;
@@ -101,6 +104,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(data.user as AuthUser);
   }, []);
 
+  // Adopts a session minted elsewhere (Phase C cross-subdomain handoff): stores
+  // the token for THIS host and sets the user, with no extra round-trip.
+  const adoptSession = useCallback((token: string, u: AuthUser) => {
+    setTokenCookie(token);
+    setUser(u);
+    setLoading(false);
+  }, []);
+
   const logout = useCallback(() => {
     // Record the sign-out on the backend (fire-and-forget; the auth cookie is
     // still present so the proxy forwards it). Never block the logout on it.
@@ -124,7 +135,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, refresh, can, canAny }}>
+    <AuthContext.Provider
+      value={{ user, loading, login, adoptSession, logout, refresh, can, canAny }}
+    >
       {children}
     </AuthContext.Provider>
   );

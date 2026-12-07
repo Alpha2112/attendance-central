@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { classifyHost } from '@/lib/host';
 
 /**
  * Centralized API proxy. Forwards every /api/* dashboard call to the backend
@@ -20,6 +21,16 @@ async function proxy(request: NextRequest, segments: string[]): Promise<NextResp
   const cookieToken = request.cookies.get('auth_token')?.value;
   if (auth) headers['Authorization'] = auth;
   else if (cookieToken) headers['Authorization'] = `Bearer ${cookieToken}`;
+
+  // Carry the active workspace (from the host) so the backend scopes this request
+  // to that tenant — a user acting inside a tenant workspace operates on that
+  // tenant, and on the admin host a super admin is confined to their own tenant.
+  // localhost / auth / landing send nothing, so behavior there is unchanged.
+  const workspace = classifyHost(request.headers.get('host'));
+  if (workspace.kind === 'tenant' || workspace.kind === 'admin') {
+    headers['x-workspace-kind'] = workspace.kind;
+    if (workspace.subdomain) headers['x-workspace-subdomain'] = workspace.subdomain;
+  }
 
   let body: string | undefined;
   if (method !== 'GET' && method !== 'HEAD') {

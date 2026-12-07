@@ -1,8 +1,9 @@
-import { Controller, Get, Inject } from '@nestjs/common';
+import { Controller, Get, Inject, ForbiddenException } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import type { AppConfig } from '@attendance/config';
 import { CONFIG_TOKEN } from '../config/config.module.js';
-import { RequirePermissions } from '../auth/decorators.js';
+import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
+import { type TenantContext } from '../auth/auth.types.js';
 
 /**
  * Exposes NON-SENSITIVE platform configuration (host/port/names) for the
@@ -16,8 +17,14 @@ export class SettingsController {
 
   @Get('infra')
   @RequirePermissions('settings.view')
-  @ApiOperation({ summary: 'Non-sensitive infrastructure configuration' })
-  public infra() {
+  @ApiOperation({ summary: 'Non-sensitive infrastructure configuration (platform admins only)' })
+  public infra(@CurrentTenant() tenant: TenantContext) {
+    // Platform infrastructure details are for platform operators, not tenants.
+    if (tenant && tenant.scope !== 'PLATFORM') {
+      throw new ForbiddenException(
+        'Infrastructure settings are visible to platform administrators only.',
+      );
+    }
     const c = this.config;
     return {
       api: {

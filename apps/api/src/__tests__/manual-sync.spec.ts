@@ -319,3 +319,22 @@ describe('ManualSyncService.commit', () => {
     await expect(svc.commit(999, [row], 'tester')).rejects.toThrow(/not found/);
   });
 });
+
+describe('ManualSyncService tenant isolation (fetch/commit ownership)', () => {
+  const TENANT = { userId: 9, scope: 'TENANT', tenantId: 11, organizationId: 21 } as any;
+
+  it('fetch refuses a terminal outside the caller workspace', async () => {
+    h.findById.mockResolvedValue({ ...DEVICE, tenant_id: 99 });
+    const svc = new ManualSyncService(db, logger);
+    await expect(
+      svc.fetch(1, '2026-11-01', '2026-11-30', 'tester', TENANT),
+    ).rejects.toThrow(/not found in your workspace/i);
+  });
+
+  it('commit refuses a job whose terminal is outside the caller workspace', async () => {
+    h.findJobById.mockResolvedValue({ id: 42, device_id: 7, job_type: 'MANUAL' });
+    h.findById.mockResolvedValue({ ...DEVICE, tenant_id: 99 });
+    const svc = new ManualSyncService(db, logger);
+    await expect(svc.commit(42, [], 'tester', TENANT)).rejects.toThrow(/not found/i);
+  });
+});

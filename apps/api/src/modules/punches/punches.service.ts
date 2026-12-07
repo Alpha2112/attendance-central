@@ -1,4 +1,10 @@
-import { Injectable, Inject, NotFoundException, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import {
+  Injectable,
+  Inject,
+  NotFoundException,
+  OnModuleInit,
+  OnModuleDestroy,
+} from '@nestjs/common';
 import {
   DatabaseClient,
   DeviceRepository,
@@ -26,6 +32,8 @@ import {
   type SyncCursor,
 } from '@attendance/contracts';
 import { PunchQueryDto, IngestPunchDto } from './dto/punch-query.dto.js';
+import { type TenantContext } from '../auth/auth.types.js';
+import { tenantScope, activeTenantScope } from '../auth/tenant-scope.js';
 import { randomUUID } from 'node:crypto';
 
 /** Outbox event type that external webhook subscriptions subscribe to. */
@@ -40,6 +48,7 @@ export interface PunchLogItem {
   deviceId: number;
   deviceCode: string;
   deviceName: string;
+  organizationCode?: string | null;
   vendor: string;
   punchType: string;
   verificationType: string;
@@ -161,7 +170,9 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
   private async ensureSupremaSubscriptions(): Promise<void> {
     let devices: DeviceEntity[] = [];
     try {
-      devices = await this.deviceRepo.listByOrg(1);
+      // Cross-tenant background worker: subscribe to every tenant's Suprema
+      // devices (each punch is stamped with the device's tenant on ingest).
+      devices = await this.deviceRepo.findAll();
     } catch {
       return;
     }
@@ -289,8 +300,12 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       port: device.port || undefined,
       timezone: device.timezone || 'UTC',
       metadata: (device.metadata as Record<string, unknown>) || {},
-      createdAt: device.created_at ? new Date(device.created_at).toISOString() : new Date().toISOString(),
-      updatedAt: device.updated_at ? new Date(device.updated_at).toISOString() : new Date().toISOString(),
+      createdAt: device.created_at
+        ? new Date(device.created_at).toISOString()
+        : new Date().toISOString(),
+      updatedAt: device.updated_at
+        ? new Date(device.updated_at).toISOString()
+        : new Date().toISOString(),
     };
   }
 
@@ -298,7 +313,10 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
    * Persists a normalized Suprema real-time punch into raw_punch_logs + attendance_logs
    * (idempotent) and republishes it on attendance.normalized.v1.
    */
-  private async persistSupremaPunch(device: DeviceEntity, event: RawAttendanceEvent): Promise<void> {
+  private async persistSupremaPunch(
+    device: DeviceEntity,
+    event: RawAttendanceEvent,
+  ): Promise<void> {
     try {
       const rawVendorUserId = event.vendorUserId;
       if (!rawVendorUserId || rawVendorUserId === 'UNKNOWN_USER') return;
@@ -327,11 +345,12 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
 
       const rawLogRes = await this.db.query<any>(
         `INSERT INTO raw_punch_logs (
-          event_date, organization_id, device_id, vendor, vendor_event_id,
+          event_date, tenant_id, organization_id, device_id, vendor, vendor_event_id,
           vendor_user_id, device_time, received_at, raw_payload, payload_hash, normalization_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
         [
           eventDate,
+          device.tenant_id,
           device.organization_id,
           device.id,
           device.vendor,
@@ -367,6 +386,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
         const r = await this.attendanceRepo.insertIdempotent(
           {
             eventDate,
+            tenantId: device.tenant_id ?? undefined,
             organizationId: device.organization_id,
             employeeId: externalEmployeeId,
             deviceId: device.id,
@@ -504,10 +524,12 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     // Automatically poll real devices every 1 second so punches show up on the live stream immediately!
     this.pollIntervalTimer = setInterval(async () => {
       try {
-        const devices = await this.deviceRepo.listByOrg(1);
-        const onlineHik = devices.find((d) => d.vendor === 'HIKVISION' && d.status === 'ONLINE');
-        if (onlineHik) {
-          await this.syncFromDevice(onlineHik.id);
+        // Cross-tenant: poll every online Hikvision device (all tenants), not
+        // just org 1. Each ingested punch is stamped with the device's tenant.
+        const devices = await this.deviceRepo.findAll();
+        const onlineHik = devices.filter((d) => d.vendor === 'HIKVISION' && d.status === 'ONLINE');
+        for (const d of onlineHik) {
+          await this.syncFromDevice(d.id);
         }
       } catch {
         // background poll non-blocking
@@ -515,13 +537,26 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     }, 1000);
   }
 
-  public async getHistoricalLogs(query: PunchQueryDto): Promise<{
+  public async getHistoricalLogs(
+    query: PunchQueryDto,
+    tenant?: TenantContext,
+  ): Promise<{
     items: PunchLogItem[];
     total: number;
     nextCursor?: { punchTimeUtc: string; id: number };
   }> {
     const conditions: string[] = ['1=1'];
     const params: unknown[] = [];
+
+    // Tenant isolation on attendance_logs.tenant_id (backfilled by migration
+    // 014). Applied before the count snapshot so totals are tenant-accurate.
+    if (tenant) {
+      const scope = tenantScope(tenant, 'a.tenant_id');
+      if (scope.clause) {
+        conditions.push(scope.clause);
+        params.push(...scope.params);
+      }
+    }
 
     if (query.employeeId) {
       conditions.push('a.employee_id = ?');
@@ -578,9 +613,11 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
         a.event_fingerprint,
         d.device_code,
         d.name AS device_name,
+        o.code AS organization_code,
         m.metadata AS mapping_metadata
       FROM attendance_logs a
       LEFT JOIN devices d ON d.id = a.device_id
+      LEFT JOIN organizations o ON o.id = a.organization_id
       LEFT JOIN device_employee_mappings m ON (m.device_id = a.device_id AND m.external_employee_id = a.employee_id)
       WHERE ${conditions.join(' AND ')}
       ORDER BY a.punch_time_utc DESC, a.id DESC
@@ -596,9 +633,14 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     const items: PunchLogItem[] = records.map((r) => {
       let meta: Record<string, unknown> = {};
       if (r.mapping_metadata) {
-        meta = typeof r.mapping_metadata === 'string' ? JSON.parse(r.mapping_metadata) : r.mapping_metadata;
+        meta =
+          typeof r.mapping_metadata === 'string'
+            ? JSON.parse(r.mapping_metadata)
+            : r.mapping_metadata;
       }
-      const eventDate = r.event_date ? new Date(r.event_date).toISOString().split('T')[0]! : new Date().toISOString().split('T')[0]!;
+      const eventDate = r.event_date
+        ? new Date(r.event_date).toISOString().split('T')[0]!
+        : new Date().toISOString().split('T')[0]!;
       return {
         id: r.id,
         eventDate,
@@ -608,6 +650,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
         deviceId: r.device_id,
         deviceCode: r.device_code || `DEV-${r.device_id}`,
         deviceName: r.device_name || 'Biometric Terminal',
+        organizationCode: r.organization_code ?? null,
         vendor: (r.vendor || 'HIKVISION').toUpperCase(),
         punchType: r.punch_type || 'IN',
         verificationType: r.verification_type || 'FACE',
@@ -654,8 +697,8 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  public async getLiveFeed(limit = 25): Promise<PunchLogItem[]> {
-    const res = await this.getHistoricalLogs({ limit });
+  public async getLiveFeed(limit = 25, tenant?: TenantContext): Promise<PunchLogItem[]> {
+    const res = await this.getHistoricalLogs({ limit }, tenant);
     return res.items;
   }
 
@@ -727,7 +770,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       error?: string;
     }>;
   }> {
-    const devices = await this.deviceRepo.listByOrg(1);
+    const devices = await this.deviceRepo.findAll();
     const pullDevices = devices.filter((d) => d.vendor === 'HIKVISION');
 
     if (pullDevices.length === 0) {
@@ -880,7 +923,13 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       // Oldest-first so the first processed event in the page is the oldest.
       rawList.sort((a, b) => (a.serialNo || 0) - (b.serialNo || 0));
       const infoList = rawList.filter(
-        (i) => i.employeeNoString || i.name || i.cardNo || i.minor === 75 || i.minor === 38 || i.minor === 1,
+        (i) =>
+          i.employeeNoString ||
+          i.name ||
+          i.cardNo ||
+          i.minor === 75 ||
+          i.minor === 38 ||
+          i.minor === 1,
       );
 
       let pageMinSerial = Number.POSITIVE_INFINITY;
@@ -1004,11 +1053,26 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     let verificationType: VerificationType = VerificationType.FACE;
     const verifyModeStr = (info.currentVerifyMode || '').toLowerCase();
 
-    if (info.minor === 38 || info.minor === 39 || verifyModeStr === 'fingerprint' || verifyModeStr === 'fp') {
+    if (
+      info.minor === 38 ||
+      info.minor === 39 ||
+      verifyModeStr === 'fingerprint' ||
+      verifyModeStr === 'fp'
+    ) {
       verificationType = VerificationType.FINGERPRINT;
-    } else if (info.minor === 1 || info.minor === 2 || info.minor === 5 || verifyModeStr === 'card') {
+    } else if (
+      info.minor === 1 ||
+      info.minor === 2 ||
+      info.minor === 5 ||
+      verifyModeStr === 'card'
+    ) {
       verificationType = VerificationType.CARD;
-    } else if (info.minor === 75 || info.minor === 76 || Boolean((info as any).FaceRect) || verifyModeStr === 'face') {
+    } else if (
+      info.minor === 75 ||
+      info.minor === 76 ||
+      Boolean((info as any).FaceRect) ||
+      verifyModeStr === 'face'
+    ) {
       verificationType = VerificationType.FACE;
     } else if (verifyModeStr.includes('finger') || verifyModeStr.includes('fp')) {
       verificationType = VerificationType.FINGERPRINT;
@@ -1035,11 +1099,12 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     // Insert raw punch log.
     const rawLogRes = await this.db.query<any>(
       `INSERT INTO raw_punch_logs (
-        event_date, organization_id, device_id, vendor, vendor_event_id,
+        event_date, tenant_id, organization_id, device_id, vendor, vendor_event_id,
         vendor_user_id, device_time, received_at, raw_payload, payload_hash, normalization_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
       [
         eventDate,
+        device.tenant_id,
         device.organization_id,
         device.id,
         device.vendor,
@@ -1081,6 +1146,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       const r = await this.attendanceRepo.insertIdempotent(
         {
           eventDate,
+          tenantId: device.tenant_id ?? undefined,
           organizationId: device.organization_id,
           employeeId: externalEmployeeId,
           deviceId: device.id,
@@ -1119,9 +1185,20 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     return { processed: true, inserted: result.inserted };
   }
 
-  public async ingestSimulatedPunch(dto: IngestPunchDto): Promise<PunchLogItem> {
-    const orgId = 1;
-    let device: DeviceEntity | null = await this.deviceRepo.findByOrgAndCode(orgId, dto.deviceCode || 'DEV-HQ-HIK01');
+  public async ingestSimulatedPunch(
+    dto: IngestPunchDto,
+    tenant?: TenantContext,
+  ): Promise<PunchLogItem> {
+    // Tenant/workspace isolation: a simulated punch must belong to the caller's
+    // workspace, not a hardcoded org. Resolve the organization from the active
+    // tenant context (the workspace org); an unconfined platform caller keeps the
+    // legacy default of org 1.
+    const active = tenant ? activeTenantScope(tenant) : { all: true, tenantId: null };
+    const orgId = tenant && !active.all ? tenant.organizationId : 1;
+    let device: DeviceEntity | null = await this.deviceRepo.findByOrgAndCode(
+      orgId,
+      dto.deviceCode || 'DEV-HQ-HIK01',
+    );
     if (!device) {
       const list = await this.deviceRepo.listByOrg(orgId);
       device = list[0] ?? null;
@@ -1129,6 +1206,15 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     if (!device) {
       throw new NotFoundException('No active terminal found for punch simulation');
     }
+    // The punch belongs to the device's tenant (falls back to the active tenant).
+    const writeTenantId = device.tenant_id ?? active.tenantId ?? null;
+    // Use the device's real organization code (not a hardcoded tenant) so the
+    // event fingerprint and outbound payload carry the correct org.
+    const orgRows = (await this.db.query(
+      'SELECT code FROM organizations WHERE id = ? LIMIT 1',
+      [device.organization_id],
+    )) as Array<{ code: string }>;
+    const orgCode = orgRows[0]?.code ?? String(device.organization_id);
 
     const externalEmployeeId = dto.employeeId || 'EMP-1001';
     const now = new Date();
@@ -1138,7 +1224,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     const verificationType = (dto.verificationType as VerificationType) || VerificationType.FACE;
 
     const fingerprint = generateEventFingerprint({
-      organizationId: 'ORG-TECHIVE',
+      organizationId: orgCode,
       employeeId: externalEmployeeId,
       deviceId: device.device_code,
       punchTimeUtc,
@@ -1147,11 +1233,12 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
 
     const rawLogRes = await this.db.query<any>(
       `INSERT INTO raw_punch_logs (
-        event_date, organization_id, device_id, vendor, vendor_event_id,
+        event_date, tenant_id, organization_id, device_id, vendor, vendor_event_id,
         vendor_user_id, device_time, received_at, raw_payload, payload_hash, normalization_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
       [
         eventDate,
+        writeTenantId,
         device.organization_id,
         device.id,
         device.vendor,
@@ -1167,6 +1254,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
 
     const attRecord = await this.attendanceRepo.insertIdempotent({
       eventDate,
+      tenantId: writeTenantId ?? undefined,
       organizationId: device.organization_id,
       employeeId: externalEmployeeId,
       deviceId: device.id,
@@ -1190,7 +1278,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
         value: {
           eventId: randomUUID(),
           schemaVersion: 1,
-          organizationId: 'ORG-TECHIVE',
+          organizationId: orgCode,
           employeeId: externalEmployeeId,
           deviceId: device.device_code,
           vendor: device.vendor,
@@ -1212,7 +1300,8 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       id: attRecord?.id || rawLogId,
       eventDate,
       employeeId: externalEmployeeId,
-      employeeName: externalEmployeeId === 'EMP-1001' ? 'Sarah Jenkins' : `Employee ${externalEmployeeId}`,
+      employeeName:
+        externalEmployeeId === 'EMP-1001' ? 'Sarah Jenkins' : `Employee ${externalEmployeeId}`,
       department: 'Engineering & Biometrics',
       deviceId: device.id,
       deviceCode: device.device_code,
@@ -1238,14 +1327,19 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       return { received: false, count: 0 };
     }
 
-    const device = (await this.deviceRepo.findByOrgAndCode(1, 'DEV-HQ-HIK01')) || (await this.deviceRepo.listByOrg(1))[0];
+    const device =
+      (await this.deviceRepo.findByOrgAndCode(1, 'DEV-HQ-HIK01')) ||
+      (await this.deviceRepo.listByOrg(1))[0];
     if (!device) {
       return { received: false, count: 0 };
     }
 
-    const rawVendorUserId = acsEvent.employeeNoString || acsEvent.cardNo || String(acsEvent.serialNo || '1');
+    const rawVendorUserId =
+      acsEvent.employeeNoString || acsEvent.cardNo || String(acsEvent.serialNo || '1');
     const mapping = await this.mappingRepo.findMapping(device.id, rawVendorUserId);
-    const externalEmployeeId = mapping ? mapping.external_employee_id : `EMP-${rawVendorUserId.padStart(4, '0')}`;
+    const externalEmployeeId = mapping
+      ? mapping.external_employee_id
+      : `EMP-${rawVendorUserId.padStart(4, '0')}`;
 
     const now = new Date();
     const eventDate = now.toISOString().split('T')[0]!;
@@ -1274,11 +1368,12 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
 
     const rawLogRes = await this.db.query<any>(
       `INSERT INTO raw_punch_logs (
-        event_date, organization_id, device_id, vendor, vendor_event_id,
+        event_date, tenant_id, organization_id, device_id, vendor, vendor_event_id,
         vendor_user_id, device_time, received_at, raw_payload, payload_hash, normalization_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), ?, ?, 'PROCESSED')`,
       [
         eventDate,
+        device.tenant_id,
         device.organization_id,
         device.id,
         device.vendor,
@@ -1315,6 +1410,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       const r = await this.attendanceRepo.insertIdempotent(
         {
           eventDate,
+          tenantId: device.tenant_id ?? undefined,
           organizationId: device.organization_id,
           employeeId: externalEmployeeId,
           deviceId: device.id,
@@ -1352,12 +1448,30 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     return { received: true, count: 1 };
   }
 
-  public async purgeLogs(): Promise<{ success: boolean; message: string; checkpoint: number }> {
-    await this.db.query('DELETE FROM attendance_logs');
-    await this.db.query('DELETE FROM raw_punch_logs');
+  public async purgeLogs(
+    tenant?: TenantContext,
+  ): Promise<{ success: boolean; message: string; checkpoint: number }> {
+    // Tenant isolation: a tenant (or a platform admin confined to a workspace)
+    // purges ONLY its own punch logs. An unconfined platform admin purges all.
+    const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
+    await this.db.query(
+      `DELETE FROM attendance_logs${scope.clause ? ` WHERE ${scope.clause}` : ''}`,
+      scope.params,
+    );
+    await this.db.query(
+      `DELETE FROM raw_punch_logs${scope.clause ? ` WHERE ${scope.clause}` : ''}`,
+      scope.params,
+    );
 
-    // Get current total matches from device to set checkpoint
+    // Only a platform-wide purge resets the demo terminal's sync checkpoint.
     let checkpoint = 0;
+    if (scope.clause) {
+      return {
+        success: true,
+        message: 'Workspace punch logs purged.',
+        checkpoint,
+      };
+    }
     try {
       const device = await this.deviceRepo.findByOrgAndCode(1, 'DEV-HQ-HIK01');
       if (device) {
@@ -1392,18 +1506,37 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
 
     return {
       success: true,
-      message: 'All logs purged. Checkpoint set to current terminal count so only new punches will be captured.',
+      message:
+        'All logs purged. Checkpoint set to current terminal count so only new punches will be captured.',
       checkpoint,
     };
   }
 
-  public async deletePunchLog(id: number): Promise<{ success: boolean; id: number }> {
-    await this.db.query('DELETE FROM attendance_logs WHERE id = ?', [id]);
+  public async deletePunchLog(
+    id: number,
+    tenant?: TenantContext,
+  ): Promise<{ success: boolean; id: number }> {
+    // Tenant isolation: a tenant can only delete its own punch rows.
+    const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
+    await this.db.query(
+      `DELETE FROM attendance_logs WHERE id = ?${scope.clause ? ` AND ${scope.clause}` : ''}`,
+      [id, ...scope.params],
+    );
     return { success: true, id };
   }
 
-  public async reemitToKafka(id: number): Promise<{ success: boolean; eventId: string }> {
-    const rows = await this.db.query<any>('SELECT a.*, d.device_code FROM attendance_logs a JOIN devices d ON a.device_id = d.id WHERE a.id = ? OR a.raw_log_id = ?', [id, id]);
+  public async reemitToKafka(
+    id: number,
+    tenant?: TenantContext,
+  ): Promise<{ success: boolean; eventId: string }> {
+    const scope = tenant ? tenantScope(tenant, 'a.tenant_id') : { clause: '', params: [] };
+    const rows = await this.db.query<any>(
+      `SELECT a.*, d.device_code, o.code AS org_code FROM attendance_logs a
+         JOIN devices d ON a.device_id = d.id
+         LEFT JOIN organizations o ON o.id = a.organization_id
+       WHERE (a.id = ? OR a.raw_log_id = ?)${scope.clause ? ` AND ${scope.clause}` : ''}`,
+      [id, id, ...scope.params],
+    );
     if (!rows || rows.length === 0) {
       throw new NotFoundException(`Punch record #${id} not found`);
     }
@@ -1416,7 +1549,7 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
       value: {
         eventId,
         schemaVersion: 1,
-        organizationId: 'ORG-TECHIVE',
+        organizationId: rec.org_code ?? String(rec.organization_id),
         employeeId: rec.employee_id,
         deviceId: rec.device_code,
         vendor: rec.vendor,

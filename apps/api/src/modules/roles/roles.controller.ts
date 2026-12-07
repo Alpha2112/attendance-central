@@ -12,7 +12,8 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { RolesService } from './roles.service.js';
-import { RequirePermissions } from '../auth/decorators.js';
+import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
+import { type TenantContext } from '../auth/auth.types.js';
 
 @ApiTags('roles')
 @ApiBearerAuth()
@@ -23,21 +24,21 @@ export class RolesController {
   // Permission catalog (for the role editor). Placed before :id to avoid clashing.
   @Get('permissions/catalog')
   @RequirePermissions('permissions.view')
-  @ApiOperation({ summary: 'List the full permission catalog' })
-  public catalog() {
-    return this.rolesService.listPermissions();
+  @ApiOperation({ summary: 'List the permission catalog (tenant-level only for tenants)' })
+  public catalog(@CurrentTenant() tenant: TenantContext) {
+    return this.rolesService.listPermissions(tenant);
   }
 
   @Get()
   @RequirePermissions('roles.view')
-  public list() {
-    return this.rolesService.list();
+  public list(@CurrentTenant() tenant: TenantContext) {
+    return this.rolesService.list(tenant);
   }
 
   @Get(':id')
   @RequirePermissions('roles.view')
-  public getOne(@Param('id') id: string) {
-    return this.rolesService.getOne(Number(id));
+  public getOne(@Param('id') id: string, @CurrentTenant() tenant: TenantContext) {
+    return this.rolesService.getOne(Number(id), tenant);
   }
 
   @Post()
@@ -45,8 +46,9 @@ export class RolesController {
   public create(
     @Body()
     dto: { code?: string; name?: string; description?: string | null; permissionIds?: number[] },
+    @CurrentTenant() tenant: TenantContext,
   ) {
-    return this.rolesService.create(dto);
+    return this.rolesService.create(dto, tenant);
   }
 
   @Patch(':id')
@@ -54,20 +56,25 @@ export class RolesController {
   public update(
     @Param('id') id: string,
     @Body() dto: { name?: string; description?: string | null },
+    @CurrentTenant() tenant: TenantContext,
   ) {
-    return this.rolesService.update(Number(id), dto);
+    return this.rolesService.update(Number(id), dto, tenant);
   }
 
   @Patch(':id/permissions')
   @RequirePermissions('roles.assign_permissions')
-  public setPermissions(@Param('id') id: string, @Body() dto: { permissionIds?: number[] }) {
-    return this.rolesService.setPermissions(Number(id), dto?.permissionIds ?? []);
+  public setPermissions(
+    @Param('id') id: string,
+    @Body() dto: { permissionIds?: number[] },
+    @CurrentTenant() tenant: TenantContext,
+  ) {
+    return this.rolesService.setPermissions(Number(id), dto?.permissionIds ?? [], tenant);
   }
 
   @Delete(':id')
   @RequirePermissions('roles.delete')
   @HttpCode(HttpStatus.OK)
-  public remove(@Param('id') id: string) {
-    return this.rolesService.remove(Number(id));
+  public remove(@Param('id') id: string, @CurrentTenant() tenant: TenantContext) {
+    return this.rolesService.remove(Number(id), tenant);
   }
 }
