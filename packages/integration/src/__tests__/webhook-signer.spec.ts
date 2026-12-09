@@ -56,4 +56,22 @@ describe('WebhookSigner', () => {
       expect(signer.ed25519PublicKey(99).base64).not.toBe(signer.ed25519PublicKey(100).base64);
     });
   });
+
+  describe('key ref migration safety', () => {
+    it('a numeric ref and its string form yield the SAME key (back-compat on backfill)', () => {
+      // Existing integrations backfill signing_key_ref = CAST(id AS CHAR); the key
+      // must not change, so `12` (number) and `"12"` (string) must be identical.
+      expect(signer.ed25519PublicKey(12).base64).toBe(signer.ed25519PublicKey('12').base64);
+      expect(signer.hmacSecret(12)).toBe(signer.hmacSecret('12'));
+      expect(signer.sign(12, 'ED25519', body, timestamp).header).toBe(
+        signer.sign('12', 'ED25519', body, timestamp).header,
+      );
+    });
+
+    it('a distinct (random) ref yields a different key — id-independent identity', () => {
+      expect(signer.ed25519PublicKey('11111111-2222-3333-4444-555555555555').base64).not.toBe(
+        signer.ed25519PublicKey(12).base64,
+      );
+    });
+  });
 });

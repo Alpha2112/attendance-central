@@ -25,6 +25,7 @@ import { Can } from '@/components/can';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { copyText } from '@/lib/clipboard';
 import {
   Table,
   TableBody,
@@ -226,7 +227,7 @@ export default function PunchesPage() {
   };
 
   const handleCopyFingerprint = (hash: string) => {
-    navigator.clipboard.writeText(hash);
+    void copyText(hash);
     setCopiedFingerprint(true);
     showBanner('📋 Copied SHA-256 fingerprint hash to clipboard!', 'info');
     setTimeout(() => setCopiedFingerprint(false), 2000);

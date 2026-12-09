@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, BadRequestException } from '@nestjs/common';
 
 /**
  * Service-level tenant isolation for Integrations & Outbox (SaaS Phase 1):
@@ -29,7 +29,8 @@ const { IntegrationsService } = await import('../modules/integrations/integratio
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as any;
 const db = { query: h.dbQuery } as any;
-const makeSvc = () => new IntegrationsService(db, logger);
+const audit = { record: vi.fn() } as any;
+const makeSvc = () => new IntegrationsService(db, logger, audit);
 
 const TENANT_A = { userId: 1, organizationId: 10, tenantId: 100, scope: 'TENANT' as const };
 const PLATFORM = { userId: 9, organizationId: 1, tenantId: 3, scope: 'PLATFORM' as const };
@@ -163,5 +164,91 @@ describe('IntegrationsService — create stamps the active workspace', () => {
     await svc.create({ name: 'W', endpointUrl: 'https://x' } as any, PLATFORM);
     const insert = findInsert()!;
     expect(insert[1][0]).toBe(1); // organization_id = ORG_ID
+  });
+});
+
+describe('IntegrationsService — guided setup lifecycle (advanceSetup)', () => {
+  const noUpdate = () =>
+    h.dbQuery.mock.calls.every((c) => !/UPDATE integrations/i.test(c[0] as string));
+
+  it('rejects an unknown state before touching the DB', async () => {
+    await expect(makeSvc().advanceSetup(7, 'NOPE', TENANT_A)).rejects.toThrow(BadRequestException);
+    expect(h.dbQuery).not.toHaveBeenCalled();
+  });
+
+  it('a foreign/missing integration is 404 and issues no UPDATE', async () => {
+    h.dbQuery.mockResolvedValue([]); // getRow finds nothing for this tenant
+    await expect(makeSvc().advanceSetup(7, 'ACTIVE', TENANT_A)).rejects.toThrow(NotFoundException);
+    expect(noUpdate()).toBe(true);
+  });
+
+  it('advances forward and flips status to ACTIVE when reaching ACTIVE', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'CONFIGURED' }]); // getRow
+    h.dbQuery.mockResolvedValue({}); // UPDATE
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7, setupStatus: 'ACTIVE' });
+    await svc.advanceSetup(7, 'active', TENANT_A);
+    const upd = h.dbQuery.mock.calls.find((c) =>
+      /UPDATE integrations SET setup_status/i.test(c[0]),
+    );
+    expect(upd).toBeTruthy();
+    expect(upd![0]).toMatch(/status = 'ACTIVE'/);
+    expect(upd![1]).toEqual(['ACTIVE', 7]);
+  });
+
+  it('rejects a backward move within the happy path', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'ACTIVE' }]); // getRow
+    await expect(makeSvc().advanceSetup(7, 'CONFIGURED', TENANT_A)).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(noUpdate()).toBe(true);
+  });
+
+  it('is idempotent — re-asserting the current state issues no UPDATE', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'ACTIVE' }]); // getRow
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7, setupStatus: 'ACTIVE' });
+    await svc.advanceSetup(7, 'ACTIVE', TENANT_A);
+    expect(noUpdate()).toBe(true);
+  });
+
+  it('records an audit entry on a successful advance', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'CONFIGURED' }]); // getRow
+    h.dbQuery.mockResolvedValue({}); // UPDATE
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await svc.advanceSetup(7, 'ACTIVE', TENANT_A);
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'INTEGRATION_SETUP_ADVANCED', resourceId: '7' }),
+    );
+  });
+});
+
+describe('IntegrationsService — rotateKey', () => {
+  it('a foreign integration is 404 and issues no UPDATE', async () => {
+    h.dbQuery.mockResolvedValue([]); // getRow finds nothing
+    await expect(makeSvc().rotateKey(7, TENANT_A)).rejects.toThrow(NotFoundException);
+    expect(h.dbQuery.mock.calls.every((c) => !/UPDATE integrations/i.test(c[0] as string))).toBe(
+      true,
+    );
+  });
+
+  it('assigns a new signing_key_ref, pauses delivery, resets lifecycle, and audits', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100 }]); // getRow
+    h.dbQuery.mockResolvedValue({}); // UPDATE
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await svc.rotateKey(7, TENANT_A);
+    const upd = h.dbQuery.mock.calls.find((c) =>
+      /UPDATE integrations[\s\S]*signing_key_ref/i.test(c[0] as string),
+    );
+    expect(upd).toBeTruthy();
+    expect(upd![0]).toMatch(/status = 'PENDING'/);
+    expect(upd![0]).toMatch(/setup_status = 'AWAITING_RECEIVER_REGISTRATION'/);
+    expect(typeof upd![1][0]).toBe('string'); // a fresh ref param
+    expect((upd![1][0] as string).length).toBeGreaterThan(10);
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'INTEGRATION_KEY_ROTATED' }),
+    );
   });
 });

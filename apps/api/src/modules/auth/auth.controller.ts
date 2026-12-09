@@ -10,7 +10,7 @@ import {
   Inject,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
-import { AuthService, type AuthContext } from './auth.service.js';
+import { AuthService, type AuthContext, type HandoffTarget } from './auth.service.js';
 import { LoginDto, ChangePasswordDto } from './dto/auth.dto.js';
 import { Public, CurrentUser } from './decorators.js';
 import { type AuthUser } from './auth.types.js';
@@ -59,8 +59,10 @@ export class AuthController {
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Issue a cross-subdomain sign-in handoff ticket + destination' })
-  public handoff(@CurrentUser() user: AuthUser) {
-    return this.authService.issueHandoff(user);
+  public handoff(@CurrentUser() user: AuthUser, @Body() dto?: { target?: HandoffTarget }) {
+    // No target → the caller's default destination (login). A target requests a
+    // workspace switch and is authorized server-side in issueHandoff.
+    return this.authService.issueHandoff(user, dto?.target);
   }
 
   @Public()

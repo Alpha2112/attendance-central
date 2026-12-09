@@ -35,6 +35,12 @@ export class ActivationCodesController {
     return this.service.redeem(user, dto?.code ?? '');
   }
 
+  @Get('me')
+  @ApiOperation({ summary: "The caller tenant's own activation history (masked reference)" })
+  public mine(@CurrentUser() user: AuthUser) {
+    return this.service.listMine(user);
+  }
+
   @Get('tenant/:tenantId')
   @RequirePermissions('tenants.manage')
   @ApiOperation({ summary: "A tenant's activation codes (platform)" })

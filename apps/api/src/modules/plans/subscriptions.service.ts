@@ -8,10 +8,82 @@ import {
 } from '@nestjs/common';
 import { DatabaseClient } from '@attendance/database';
 import { AuditService } from '../audit/audit.service.js';
-import { EntitlementsService } from '../entitlements/entitlements.service.js';
+import { EntitlementsService, type Entitlements } from '../entitlements/entitlements.service.js';
 import { type AuthUser } from '../auth/auth.types.js';
 import { toTenantContext } from '../auth/decorators.js';
 import { resolveWriteTenantId } from '../auth/tenant-scope.js';
+
+/** Why there is no recurring payment to count down to (when `recurring` is false). */
+export type NoPaymentReason = 'NO_SUBSCRIPTION' | 'FREE_PLAN' | 'CANCELED';
+
+/** The next expected payment for a tenant (authoritative, derived from the subscription). */
+export interface NextPayment {
+  /** True only for a paid, non-cancelled plan that will bill again. */
+  recurring: boolean;
+  /** ISO date the next payment (or, for a cancelled plan, access) falls due. */
+  date: string | null;
+  amount: number | null;
+  currency: string | null;
+  billingCycle: string | null;
+  /** Present when `recurring` is false, explaining why. */
+  reason: NoPaymentReason | null;
+}
+
+/**
+ * Derives the next expected payment from resolved entitlements. Pure (no I/O) so
+ * it is the single source of truth for both the billing page and the global
+ * countdown, and is unit-testable in isolation.
+ *
+ * A payment is only expected for a paid plan (price > 0) that is active/trialing
+ * and not cancelled. Free plans, cancelled subscriptions and grandfathered
+ * tenants with no subscription have no recurring payment.
+ */
+export function computeNextPayment(e: Entitlements): NextPayment {
+  const currency = e.currency ?? null;
+  const billingCycle = e.billingCycle ?? null;
+  if (!e.hasSubscription) {
+    return {
+      recurring: false,
+      date: null,
+      amount: null,
+      currency,
+      billingCycle,
+      reason: 'NO_SUBSCRIPTION',
+    };
+  }
+  // A cancelled plan keeps access until the period end but will NOT bill again.
+  if (e.status === 'CANCELED') {
+    return {
+      recurring: false,
+      date: e.currentPeriodEnd ?? null,
+      amount: null,
+      currency,
+      billingCycle,
+      reason: 'CANCELED',
+    };
+  }
+  const cycle = billingCycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
+  const amount = cycle === 'ANNUAL' ? e.priceAnnual : e.priceMonthly;
+  if (amount == null || amount <= 0) {
+    return {
+      recurring: false,
+      date: null,
+      amount: amount ?? null,
+      currency,
+      billingCycle: cycle,
+      reason: 'FREE_PLAN',
+    };
+  }
+  // Paid, recurring: the next payment is due at the current period end.
+  return {
+    recurring: true,
+    date: e.currentPeriodEnd ?? null,
+    amount,
+    currency: currency ?? 'USD',
+    billingCycle: cycle,
+    reason: null,
+  };
+}
 
 export interface AssignDto {
   planId?: number;
@@ -194,6 +266,6 @@ export class SubscriptionsService {
     if (entitlements.hasSubscription && !entitlements.active) {
       warnings.push('Your subscription has expired — renew to continue creating or syncing.');
     }
-    return { entitlements, usage, warnings };
+    return { entitlements, usage, warnings, nextPayment: computeNextPayment(entitlements) };
   }
 }

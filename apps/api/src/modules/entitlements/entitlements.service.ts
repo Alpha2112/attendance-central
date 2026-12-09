@@ -27,6 +27,10 @@ export interface Entitlements {
   currentPeriodEnd: string | null;
   trialEndsAt: string | null;
   graceUntil: string | null;
+  /** The active plan's recurring price (null = unknown / no plan). */
+  priceMonthly: number | null;
+  priceAnnual: number | null;
+  currency: string | null;
 }
 
 export interface Usage {
@@ -64,6 +68,9 @@ export class EntitlementsService {
     currentPeriodEnd: null,
     trialEndsAt: null,
     graceUntil: null,
+    priceMonthly: null,
+    priceAnnual: null,
+    currency: null,
   };
 
   private parseJson(v: unknown): any {
@@ -83,7 +90,9 @@ export class EntitlementsService {
     const rows = (await this.db.query(
       `SELECT s.*, p.code AS plan_code, p.name AS plan_name,
               p.max_users AS p_max_users, p.max_devices AS p_max_devices,
-              p.device_model_limit AS p_model_limit, p.allowed_vendors AS p_vendors
+              p.device_model_limit AS p_model_limit, p.allowed_vendors AS p_vendors,
+              p.price_monthly AS p_price_monthly, p.price_annual AS p_price_annual,
+              p.currency AS p_currency
        FROM subscriptions s LEFT JOIN plans p ON p.id = s.plan_id
        WHERE s.tenant_id = ? LIMIT 1`,
       [tenantId],
@@ -140,6 +149,9 @@ export class EntitlementsService {
       currentPeriodEnd: s.current_period_end ?? null,
       trialEndsAt: s.trial_ends_at ?? null,
       graceUntil: s.grace_until ?? null,
+      priceMonthly: num(s.p_price_monthly),
+      priceAnnual: num(s.p_price_annual),
+      currency: s.p_currency ?? null,
     };
   }
 

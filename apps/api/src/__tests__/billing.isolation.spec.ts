@@ -101,6 +101,39 @@ describe('PaymentsService — me/initiate target the active tenant', () => {
     const insert = h.dbQuery.mock.calls.find((c) => /INSERT INTO payments/i.test(c[0]))!;
     expect(insert[1][0]).toBe(11); // tenant_id = workspace, not home tenant 3
   });
+
+  it('builds the simulated checkout on the caller origin (Issue A: keeps the session)', async () => {
+    h.dbQuery.mockImplementation(async (sql: string) => {
+      if (/FROM plans WHERE id/i.test(sql))
+        return [{ id: 1, price_monthly: 100, price_annual: 1000, currency: 'ETB', code: 'PRO' }];
+      if (/FROM tenants WHERE id/i.test(sql)) return [{ name: 'Acme' }];
+      if (/INSERT INTO payments/i.test(sql)) return { insertId: 1 };
+      return [];
+    });
+    const svc = new PaymentsService(db, logger, audit);
+    const out = await svc.initiate(
+      TENANT as any,
+      { planId: 1, provider: 'MOCK' },
+      'http://acme.lvh.me:3001',
+    );
+    // Checkout stays on the user's workspace origin, not a hardcoded localhost.
+    expect(String(out.checkoutUrl)).toMatch(
+      /^http:\/\/acme\.lvh\.me:3001\/payment\/checkout\?txRef=/,
+    );
+  });
+
+  it('falls back to APP_BASE_URL when no origin is forwarded', async () => {
+    h.dbQuery.mockImplementation(async (sql: string) => {
+      if (/FROM plans WHERE id/i.test(sql))
+        return [{ id: 1, price_monthly: 100, price_annual: 1000, currency: 'ETB', code: 'PRO' }];
+      if (/FROM tenants WHERE id/i.test(sql)) return [{ name: 'Acme' }];
+      if (/INSERT INTO payments/i.test(sql)) return { insertId: 1 };
+      return [];
+    });
+    const svc = new PaymentsService(db, logger, audit);
+    const out = await svc.initiate(TENANT as any, { planId: 1, provider: 'MOCK' });
+    expect(String(out.checkoutUrl)).toMatch(/\/payment\/checkout\?txRef=/);
+  });
 });
 
 describe('SubscriptionsService.myEntitlements — active tenant', () => {

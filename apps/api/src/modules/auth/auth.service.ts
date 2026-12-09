@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
   BadRequestException,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import {
   DatabaseClient,
@@ -23,6 +24,16 @@ import { TokensService } from '../tokens/tokens.service.js';
 export interface HandoffDestination {
   kind: 'admin' | 'tenant' | 'legacy';
   subdomain: string | null;
+}
+
+/**
+ * A requested workspace-switch target (Workspace Switcher). Optional on the
+ * handoff: when omitted, the caller's DEFAULT destination is used (login flow).
+ * Always authorized server-side — never trusted as proof of access.
+ */
+export interface HandoffTarget {
+  kind: 'admin' | 'tenant';
+  subdomain?: string;
 }
 
 export interface AuthContext {
@@ -283,15 +294,99 @@ export class AuthService {
    */
   public async issueHandoff(
     user: AuthUser,
+    target?: HandoffTarget,
   ): Promise<{ ticket: string; destination: HandoffDestination }> {
+    // No target → the caller's default destination (unchanged login behavior).
+    // With a target → authorize it server-side before minting the ticket.
+    const destination = target
+      ? await this.authorizeHandoffTarget(user, target)
+      : this.resolveDestination(user);
     const ticket = await this.tokens.issue(user.id, 'AUTH_HANDOFF');
-    return { ticket, destination: this.resolveDestination(user) };
+    return { ticket, destination };
   }
 
   private resolveDestination(user: AuthUser): HandoffDestination {
     if (user.scope === 'PLATFORM') return { kind: 'admin', subdomain: null };
     if (user.tenantSubdomain) return { kind: 'tenant', subdomain: user.tenantSubdomain };
     return { kind: 'legacy', subdomain: null };
+  }
+
+  /**
+   * Authorizes a requested workspace-switch target. The frontend-supplied target
+   * is a context request, NOT proof of access: a tenant user may only reach their
+   * own workspace; only a platform admin may reach the admin host or another
+   * tenant (audited). The destination host's WorkspaceContextGuard re-validates
+   * independently, so this is the first of two enforcement layers.
+   */
+  private async authorizeHandoffTarget(
+    user: AuthUser,
+    target: HandoffTarget,
+  ): Promise<HandoffDestination> {
+    // Switching workspaces is a super-admin-only power, gated by the
+    // `workspaces.switch` permission. (The default login handoff carries no
+    // target and never reaches here, so ordinary sign-in is unaffected.)
+    if (!user.permissions?.includes('workspaces.switch')) {
+      this.auditWorkspaceDenied(user, target.kind === 'admin' ? 'admin' : (target.subdomain ?? ''));
+      throw new ForbiddenException('You do not have permission to switch workspaces.');
+    }
+    if (target.kind === 'admin') {
+      if (user.scope !== 'PLATFORM') {
+        this.auditWorkspaceDenied(user, 'admin');
+        throw new ForbiddenException(
+          'Only a platform administrator can open the administration workspace.',
+        );
+      }
+      return { kind: 'admin', subdomain: null };
+    }
+
+    const sub = (target.subdomain || '').trim().toLowerCase();
+    if (!sub) throw new BadRequestException('A target workspace is required.');
+    const rows = (await this.db.query('SELECT id, name FROM tenants WHERE subdomain = ? LIMIT 1', [
+      sub,
+    ])) as Array<{ id: number; name: string }>;
+    const tenant = rows[0];
+
+    if (user.scope === 'PLATFORM') {
+      if (!tenant) throw new NotFoundException('Workspace not found.');
+      // Privileged cross-tenant access — audited at the point of switching.
+      this.audit.record({
+        tenantId: Number(tenant.id),
+        actorType: 'USER',
+        actorId: String(user.id),
+        actorName: user.fullName,
+        actorRole: user.roles[0] ?? null,
+        action: 'WORKSPACE_SWITCH',
+        module: 'Platform',
+        description: `Opened tenant workspace "${tenant.name}" (${sub}).`,
+        resourceType: 'workspace',
+        resourceId: sub,
+        status: 'SUCCESS',
+      });
+      return { kind: 'tenant', subdomain: sub };
+    }
+
+    // TENANT user: only their own workspace; never reveal another tenant exists.
+    if (!tenant || sub !== (user.tenantSubdomain || '').toLowerCase()) {
+      this.auditWorkspaceDenied(user, sub);
+      throw new NotFoundException('Workspace not found.');
+    }
+    return { kind: 'tenant', subdomain: sub };
+  }
+
+  private auditWorkspaceDenied(user: AuthUser, target: string): void {
+    this.audit.record({
+      tenantId: user.tenantId ?? null,
+      actorType: 'USER',
+      actorId: String(user.id),
+      actorName: user.fullName,
+      actorRole: user.roles[0] ?? null,
+      action: 'WORKSPACE_SWITCH',
+      module: 'Platform',
+      description: `Denied workspace switch to "${target}".`,
+      resourceType: 'workspace',
+      resourceId: target,
+      status: 'FAILED',
+    });
   }
 
   /**

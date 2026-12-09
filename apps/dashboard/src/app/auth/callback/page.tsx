@@ -12,6 +12,11 @@ import { FullPageLoader } from '@/components/full-page-loader';
  * ticket is read from the URL (not useSearchParams) so no Suspense boundary is
  * needed, and it is single-use + short-lived on the server.
  */
+// A handoff ticket is single-use. React Strict Mode (dev) mounts effects twice,
+// which would consume the ticket on the first run and fail the second; this
+// module-level guard ensures each ticket is exchanged exactly once across remounts.
+const exchangedTickets = new Set<string>();
+
 export default function AuthCallbackPage() {
   const { adoptSession } = useAuth();
   const router = useRouter();
@@ -23,7 +28,8 @@ export default function AuthCallbackPage() {
       router.replace('/login');
       return;
     }
-    let active = true;
+    if (exchangedTickets.has(ticket)) return; // already being exchanged (Strict Mode)
+    exchangedTickets.add(ticket);
     (async () => {
       try {
         const res = await fetch('/api/auth/handoff/exchange', {
@@ -33,18 +39,13 @@ export default function AuthCallbackPage() {
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data?.error?.message || 'This sign-in link has expired.');
-        if (!active) return;
         adoptSession(data.token, data.user);
         router.replace('/');
       } catch (e) {
-        if (!active) return;
         setError(e instanceof Error ? e.message : 'Sign-in failed.');
         setTimeout(() => router.replace('/login'), 2000);
       }
     })();
-    return () => {
-      active = false;
-    };
   }, [adoptSession, router]);
 
   if (error) {

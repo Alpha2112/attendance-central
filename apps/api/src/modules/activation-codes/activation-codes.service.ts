@@ -11,6 +11,8 @@ import { DatabaseClient } from '@attendance/database';
 import { AuditService } from '../audit/audit.service.js';
 import { MailerService } from '../mailer/mailer.service.js';
 import { type AuthUser } from '../auth/auth.types.js';
+import { toTenantContext } from '../auth/decorators.js';
+import { resolveWriteTenantId } from '../auth/tenant-scope.js';
 
 const CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no ambiguous chars
 
@@ -46,6 +48,22 @@ export class ActivationCodesService {
   }
   private hash(code: string): string {
     return crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
+  }
+
+  /** Records a FAILED redemption attempt. Never logs the code value itself. */
+  private auditFailed(user: AuthUser, reason: string, prefix: string | null): void {
+    this.audit.record({
+      tenantId: user.tenantId ?? null,
+      actorType: 'USER',
+      actorId: String(user.id),
+      actorName: user.fullName,
+      action: 'ACTIVATION_CODE_FAILED',
+      module: 'Billing',
+      description: `Activation code redemption failed (${reason})${prefix ? ` — ${prefix}-…` : ''}.`,
+      resourceType: 'tenant',
+      resourceId: String(user.tenantId ?? ''),
+      status: 'FAILED',
+    });
   }
 
   /** Super-admin generates a per-tenant activation code and emails it to the admin. */
@@ -130,12 +148,17 @@ export class ActivationCodesService {
       [hash],
     )) as any[];
     const ac = rows[0];
-    if (!ac) throw new BadRequestException('This activation code is invalid, used, or expired.');
+    if (!ac) {
+      this.auditFailed(user, 'invalid or already used', null);
+      throw new BadRequestException('This activation code is invalid, used, or expired.');
+    }
     if (ac.expires_at && new Date(ac.expires_at).getTime() < Date.now()) {
       await this.db.query("UPDATE activation_codes SET status = 'EXPIRED' WHERE id = ?", [ac.id]);
+      this.auditFailed(user, 'expired', ac.code_prefix);
       throw new BadRequestException('This activation code has expired.');
     }
     if (Number(ac.tenant_id) !== user.tenantId) {
+      this.auditFailed(user, 'not valid for this tenant', ac.code_prefix);
       throw new BadRequestException('This activation code is not valid for your account.');
     }
 
@@ -144,7 +167,10 @@ export class ActivationCodesService {
       "UPDATE activation_codes SET status = 'REDEEMED', redeemed_at = NOW(6), redeemed_by_user_id = ? WHERE id = ? AND status = 'ACTIVE'",
       [user.id, ac.id],
     )) as any;
-    if (!upd?.affectedRows) throw new BadRequestException('This activation code was just used.');
+    if (!upd?.affectedRows) {
+      this.auditFailed(user, 'already used', ac.code_prefix);
+      throw new BadRequestException('This activation code was just used.');
+    }
 
     // Activate the tenant (verification method CODE).
     await this.db.query(
@@ -193,6 +219,28 @@ export class ActivationCodesService {
     });
 
     return { ok: true, message: 'Your workspace is activated.', planCode };
+  }
+
+  /**
+   * The caller's OWN tenant activation history (masked). Scoped to the active
+   * tenant (a tenant user sees their own; a platform admin on a workspace host
+   * sees that workspace's), never another tenant's. Only the code PREFIX is
+   * returned — never the hash or the full code.
+   */
+  public async listMine(user: AuthUser): Promise<any[]> {
+    const tenantId = resolveWriteTenantId(toTenantContext(user), user.tenantId);
+    if (tenantId == null) return [];
+    return (await this.db.query(
+      `SELECT ac.id, ac.code_prefix, ac.status, ac.billing_cycle, ac.note,
+              ac.created_at, ac.expires_at, ac.redeemed_at,
+              p.code AS plan_code, u.full_name AS redeemed_by
+       FROM activation_codes ac
+       LEFT JOIN plans p ON p.id = ac.plan_id
+       LEFT JOIN users u ON u.id = ac.redeemed_by_user_id
+       WHERE ac.tenant_id = ?
+       ORDER BY ac.created_at DESC`,
+      [tenantId],
+    )) as any[];
   }
 
   public async list(user: AuthUser, tenantId: number): Promise<any[]> {

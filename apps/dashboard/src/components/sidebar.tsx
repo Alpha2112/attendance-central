@@ -14,7 +14,6 @@ import {
   FileText,
   DownloadCloud,
   Settings as SettingsIcon,
-  Layers,
   Building2,
   Users,
   ShieldCheck,
@@ -23,15 +22,16 @@ import {
   RotateCcw,
   Boxes,
   Package,
+  ClipboardCheck,
   CreditCard,
   TrendingUp,
   ScrollText,
   HeartPulse,
-  Globe,
 } from 'lucide-react';
 import { Badge } from './ui/badge';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth';
+import { WorkspaceSwitcher } from './workspace-switcher';
 
 interface NavItem {
   name: string;
@@ -118,10 +118,10 @@ const navSections: { title: string; items: NavItem[] }[] = [
         permission: 'plans.view',
       },
       {
-        name: 'Domain Management',
-        href: '/platform/domains',
-        icon: Globe,
-        permission: 'tenants.manage',
+        name: 'Plan Requests',
+        href: '/plans/requests',
+        icon: ClipboardCheck,
+        permission: 'subscriptions.manage',
       },
       {
         name: 'Platform Analytics',
@@ -174,9 +174,7 @@ const STORAGE_KEY = 'sidebar-collapsed';
 
 export function Sidebar({ hidePlatformAdmin = false }: { hidePlatformAdmin?: boolean } = {}) {
   const pathname = usePathname();
-  const { can, user } = useAuth();
-  // Brand subtitle reflects the active workspace rather than a hardcoded org.
-  const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'PLATFORM';
+  const { can } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
 
   // Restore the saved preference; default to collapsed on narrow screens.
@@ -216,35 +214,18 @@ export function Sidebar({ hidePlatformAdmin = false }: { hidePlatformAdmin?: boo
   return (
     <aside
       className={cn(
-        'shrink-0 border-r border-border bg-card/60 backdrop-blur-md flex flex-col h-screen select-none transition-[width] duration-200 ease-in-out',
+        // `relative z-30` lifts the sidebar's stacking context above the main
+        // content wrapper. Without it, the aside's own `backdrop-blur` traps the
+        // workspace-switcher popover inside the sidebar's context, and the main
+        // content (later in the DOM) paints on top of it.
+        'relative z-30 shrink-0 border-r border-border bg-card/60 backdrop-blur-md flex flex-col h-screen select-none transition-[width] duration-200 ease-in-out',
         collapsed ? 'w-16' : 'w-64',
       )}
     >
       {/* Header: brand + collapse toggle (always accessible) */}
       <div className="shrink-0 px-3 pt-3.5 pb-2">
         <div className={cn('flex items-center gap-2', collapsed ? 'flex-col' : 'justify-between')}>
-          <div
-            className={cn(
-              'flex items-center rounded-xl transition-colors',
-              collapsed
-                ? 'justify-center'
-                : 'flex-1 min-w-0 gap-2.5 border border-border/80 bg-muted/40 px-2.5 py-2',
-            )}
-          >
-            <div className="h-7 w-7 shrink-0 rounded-lg bg-primary text-primary-foreground flex items-center justify-center font-bold text-xs shadow-sm">
-              <Layers className="h-4 w-4" />
-            </div>
-            {!collapsed && (
-              <div className="min-w-0">
-                <div className="text-xs font-semibold tracking-tight text-foreground truncate">
-                  Techive Enterprise
-                </div>
-                <div className="text-[10px] text-muted-foreground font-mono truncate">
-                  {workspaceLabel} · PROD
-                </div>
-              </div>
-            )}
-          </div>
+          <WorkspaceSwitcher collapsed={collapsed} />
           <button
             type="button"
             onClick={toggle}

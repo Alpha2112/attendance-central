@@ -72,6 +72,26 @@ export class IntegrationsController {
     return this.service.testDispatch(id, tenant);
   }
 
+  @Post(':id/setup')
+  @RequirePermissions('integrations.edit')
+  @ApiOperation({ summary: 'Advance the guided-setup lifecycle state (wizard progress)' })
+  advanceSetup(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: { to?: string },
+    @CurrentTenant() tenant: TenantContext,
+  ) {
+    return this.service.advanceSetup(id, dto?.to ?? '', tenant);
+  }
+
+  @Post(':id/rotate-key')
+  @RequirePermissions('integrations.edit')
+  @ApiOperation({
+    summary: 'Rotate signing credentials (pauses delivery; requires re-registration)',
+  })
+  rotateKey(@Param('id', ParseIntPipe) id: number, @CurrentTenant() tenant: TenantContext) {
+    return this.service.rotateKey(id, tenant);
+  }
+
   @Post('test-reachability')
   @RequirePermissions('integrations.test')
   @ApiOperation({

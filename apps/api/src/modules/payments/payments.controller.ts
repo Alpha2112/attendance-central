@@ -4,6 +4,7 @@ import {
   Post,
   Param,
   Body,
+  Req,
   Inject,
   ParseIntPipe,
   HttpCode,
@@ -29,8 +30,16 @@ export class PaymentsController {
   @Post('initiate')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Start a checkout for the caller tenant' })
-  public initiate(@Body() dto: InitiatePaymentDto, @CurrentUser() user: AuthUser) {
-    return this.service.initiate(user, dto);
+  public initiate(
+    @Body() dto: InitiatePaymentDto,
+    @CurrentUser() user: AuthUser,
+    @Req() req: { headers?: Record<string, string | string[] | undefined> },
+  ) {
+    // The dashboard proxy forwards the browser's origin so the simulated checkout
+    // stays on the user's workspace host (keeping their session cookie).
+    const raw = req.headers?.['x-dashboard-origin'];
+    const origin = typeof raw === 'string' ? raw : undefined;
+    return this.service.initiate(user, dto, origin);
   }
 
   @Get('me')

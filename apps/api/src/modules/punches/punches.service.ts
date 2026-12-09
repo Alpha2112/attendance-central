@@ -1454,6 +1454,42 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
     // Tenant isolation: a tenant (or a platform admin confined to a workspace)
     // purges ONLY its own punch logs. An unconfined platform admin purges all.
     const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
+
+    // Clear this workspace's webhook delivery history too, so the Punch Log
+    // Recovery view resets alongside the punch logs (otherwise orphaned delivery
+    // records linger with "—" employee/punch). outbox_events + delivery_attempts
+    // have no tenant_id, so scope them via the owning rows: delivery_attempts by
+    // their integration's tenant, and outbox_events both by those attempts and by
+    // the attendance_logs' event_fingerprint (to also catch pending, never-attempted
+    // events — this one MUST run before the attendance_logs delete below).
+    if (scope.clause && tenant) {
+      const aScope = tenantScope(tenant, 'a.tenant_id');
+      const iScope = tenantScope(tenant, 'i.tenant_id');
+      await this.db.query(
+        `DELETE o FROM outbox_events o
+           JOIN delivery_attempts da ON da.outbox_event_id = o.event_id
+           JOIN integrations i ON i.id = da.integration_id
+          WHERE ${iScope.clause}`,
+        iScope.params,
+      );
+      await this.db.query(
+        `DELETE o FROM outbox_events o
+           JOIN attendance_logs a ON a.event_fingerprint = o.event_id
+          WHERE ${aScope.clause}`,
+        aScope.params,
+      );
+      await this.db.query(
+        `DELETE da FROM delivery_attempts da
+           JOIN integrations i ON i.id = da.integration_id
+          WHERE ${iScope.clause}`,
+        iScope.params,
+      );
+    } else {
+      // Platform-wide purge: wipe all delivery history.
+      await this.db.query('DELETE FROM delivery_attempts', []);
+      await this.db.query('DELETE FROM outbox_events', []);
+    }
+
     await this.db.query(
       `DELETE FROM attendance_logs${scope.clause ? ` WHERE ${scope.clause}` : ''}`,
       scope.params,
@@ -1518,6 +1554,19 @@ export class PunchesService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ success: boolean; id: number }> {
     // Tenant isolation: a tenant can only delete its own punch rows.
     const scope = tenant ? tenantScope(tenant, 'tenant_id') : { clause: '', params: [] };
+
+    // Clear this punch's webhook delivery history too, so it disappears from the
+    // Punch Log Recovery view rather than lingering as an orphaned "—" record.
+    const rows = await this.db.query<any[]>(
+      `SELECT event_fingerprint FROM attendance_logs WHERE id = ?${scope.clause ? ` AND ${scope.clause}` : ''} LIMIT 1`,
+      [id, ...scope.params],
+    );
+    const fingerprint = rows?.[0]?.event_fingerprint as string | null | undefined;
+    if (fingerprint) {
+      await this.db.query('DELETE FROM delivery_attempts WHERE outbox_event_id = ?', [fingerprint]);
+      await this.db.query('DELETE FROM outbox_events WHERE event_id = ?', [fingerprint]);
+    }
+
     await this.db.query(
       `DELETE FROM attendance_logs WHERE id = ?${scope.clause ? ` AND ${scope.clause}` : ''}`,
       [id, ...scope.params],

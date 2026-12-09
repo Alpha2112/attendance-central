@@ -23,12 +23,18 @@ import {
   X,
   Copy,
   Eye,
+  Globe,
+  ExternalLink,
+  Check,
+  Pencil,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Can } from '@/components/can';
+import { rootDomainOf } from '@/lib/host';
+import { copyText } from '@/lib/clipboard';
 
 type Detail = any;
 
@@ -36,6 +42,7 @@ const TABS = [
   'Overview',
   'Subscription',
   'Profile',
+  'Domains',
   'Users',
   'Devices',
   'Webhooks',
@@ -303,6 +310,7 @@ export default function TenantDetailPage() {
           </div>
         </Section>
       )}
+      {tab === 'Domains' && <DomainsTab tenant={d} onToast={notify} onReload={load} />}
       {tab === 'Users' && (
         <Card className="border-border/60 bg-card/60">
           <CardContent className="p-0">
@@ -629,6 +637,7 @@ function SubscriptionTab({
   const [assignOpen, setAssignOpen] = useState(false);
   const [genOpen, setGenOpen] = useState(false);
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'extend' | 'cancel' | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -690,34 +699,14 @@ function SubscriptionTab({
             </Button>
             {e?.hasSubscription && (
               <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={async () => {
-                    try {
-                      await post('/extend', { days: 30 });
-                      onToast('Extended 30 days.');
-                      void load();
-                    } catch (err) {
-                      onToast(err instanceof Error ? err.message : 'Failed', 'error');
-                    }
-                  }}
-                >
+                <Button size="sm" variant="outline" onClick={() => setConfirmAction('extend')}>
                   Extend 30d
                 </Button>
                 <Button
                   size="sm"
                   variant="outline"
                   className="text-amber-600 border-amber-500/30"
-                  onClick={async () => {
-                    try {
-                      await post('/cancel');
-                      onToast('Canceled.');
-                      void load();
-                    } catch (err) {
-                      onToast(err instanceof Error ? err.message : 'Failed', 'error');
-                    }
-                  }}
+                  onClick={() => setConfirmAction('cancel')}
                 >
                   Cancel
                 </Button>
@@ -834,6 +823,31 @@ function SubscriptionTab({
         )}
       </Section>
 
+      {confirmAction && (
+        <SubscriptionConfirmDrawer
+          action={confirmAction}
+          planName={e?.planName ?? e?.planCode ?? null}
+          periodEnd={e?.currentPeriodEnd ?? null}
+          onClose={() => setConfirmAction(null)}
+          onConfirm={async () => {
+            try {
+              if (confirmAction === 'extend') {
+                await post('/extend', { days: 30 });
+                onToast('Extended 30 days.');
+              } else {
+                await post('/cancel');
+                onToast('Subscription canceled.');
+              }
+              setConfirmAction(null);
+              void load();
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : 'Failed', 'error');
+              throw err;
+            }
+          }}
+        />
+      )}
+
       {assignOpen && (
         <AssignPlanDrawer
           plans={plans}
@@ -888,13 +902,10 @@ function CodeResultModal({
 }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
+    if (await copyText(code)) {
       setCopied(true);
       onCopied();
       setTimeout(() => setCopied(false), 2000);
-    } catch {
-      /* clipboard blocked — user can select manually */
     }
   };
   useEffect(() => {
@@ -1204,6 +1215,107 @@ function AssignPlanDrawer({
   );
 }
 
+/**
+ * Confirmation side drawer for the destructive-ish subscription actions
+ * (extend / cancel). Spells out the consequence before the change is applied.
+ */
+function SubscriptionConfirmDrawer({
+  action,
+  planName,
+  periodEnd,
+  onClose,
+  onConfirm,
+}: {
+  action: 'extend' | 'cancel';
+  planName: string | null;
+  periodEnd: string | null;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const endDate = periodEnd ? new Date(periodEnd).toLocaleDateString() : null;
+  const plan = planName ?? 'this plan';
+  const isCancel = action === 'cancel';
+  const title = isCancel ? 'Cancel subscription' : 'Extend subscription';
+  const confirmLabel = isCancel ? 'Cancel subscription' : 'Extend 30 days';
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="absolute inset-0 bg-black/70 backdrop-blur-sm"
+        onClick={onClose}
+        aria-hidden
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="relative h-full w-full max-w-md bg-card border-l border-border shadow-2xl flex flex-col animate-in slide-in-from-right-[100%] duration-300"
+      >
+        <div className="p-4 border-b border-border/60 flex items-center justify-between bg-muted/20">
+          <h2 className="text-sm font-bold text-foreground">{title}</h2>
+          <button
+            onClick={onClose}
+            className="p-1 rounded-md text-muted-foreground hover:text-foreground"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="p-4 space-y-3 flex-1">
+          {isCancel ? (
+            <>
+              <p className="text-sm text-foreground">
+                Cancel the <span className="font-semibold">{plan}</span> subscription for this
+                tenant?
+              </p>
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+                The tenant keeps access until the current period ends
+                {endDate ? ` (${endDate})` : ''}, after which it expires. No further renewals.
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-foreground">
+                Extend the <span className="font-semibold">{plan}</span> subscription by 30 days?
+              </p>
+              <p className="text-xs text-muted-foreground">
+                The current period end{endDate ? ` (${endDate})` : ''} moves forward by 30 days, and
+                any expiry/grace is cleared.
+              </p>
+            </>
+          )}
+        </div>
+        <div className="border-t border-border/60 bg-muted/20 p-3 flex justify-end gap-2">
+          <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
+            {isCancel ? 'Keep subscription' : 'Cancel'}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className={`font-semibold ${isCancel ? 'text-amber-600 border-amber-500/30' : ''}`}
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onConfirm();
+              } catch {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? 'Working…' : confirmLabel}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ActionDrawer({
   action,
   name,
@@ -1274,6 +1386,507 @@ function ActionDrawer({
           >
             {busy ? 'Working…' : `Confirm`}
           </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Domains tab — workspace subdomain + custom domain, managed in side drawers.
+// (Moved here from the former standalone /platform/domains page.)
+// ---------------------------------------------------------------------------
+
+type CheckState =
+  | { status: 'idle' }
+  | { status: 'checking' }
+  | { status: 'ok'; normalized: string }
+  | { status: 'bad'; reason: string };
+
+function DomainsTab({
+  tenant,
+  onToast,
+  onReload,
+}: {
+  tenant: any;
+  onToast: (t: string, type?: 'success' | 'error') => void;
+  onReload: () => void;
+}) {
+  const dom = tenant.domain ?? {};
+  const [root, setRoot] = useState('');
+  const [port, setPort] = useState('');
+  const [proto, setProto] = useState('http:');
+  const [editAddr, setEditAddr] = useState(false);
+  const [editDomain, setEditDomain] = useState(false);
+
+  useEffect(() => {
+    setRoot(rootDomainOf(window.location.host));
+    setPort(window.location.port ? `:${window.location.port}` : '');
+    setProto(window.location.protocol);
+  }, []);
+
+  const sub: string | null = dom.subdomain ?? null;
+  const url = sub ? `${proto}//${sub}.${root}${port}` : null;
+  const customStatus: string = dom.customDomainStatus ?? 'NONE';
+  const hasCustom = customStatus !== 'NONE' && !!dom.customDomain;
+
+  return (
+    <div className="grid md:grid-cols-2 gap-4">
+      <Section title="Workspace address">
+        {sub ? (
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs text-foreground break-all">
+              {sub}.{root || '…'}
+            </span>
+            <button
+              title="Copy URL"
+              onClick={() => {
+                if (url) {
+                  void copyText(url);
+                  onToast('Workspace URL copied.');
+                }
+              }}
+              className="text-muted-foreground hover:text-foreground"
+            >
+              <Copy className="h-3.5 w-3.5" />
+            </button>
+            {url && (
+              <a
+                href={url}
+                target="_blank"
+                rel="noreferrer"
+                title="Open workspace"
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">No workspace address set yet.</p>
+        )}
+        <Can perm="tenants.manage">
+          <div className="pt-3">
+            <Button size="sm" variant="outline" onClick={() => setEditAddr(true)}>
+              <Pencil className="h-3 w-3 mr-1.5" /> Change address
+            </Button>
+          </div>
+        </Can>
+      </Section>
+
+      <Section title="Custom domain">
+        {hasCustom ? (
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs text-foreground break-all">{dom.customDomain}</span>
+            <Badge
+              variant="outline"
+              className={`text-[10px] ${customStatus === 'ACTIVE' ? 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30' : ''}`}
+            >
+              {customStatus}
+            </Badge>
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            No custom domain. Add one like <span className="font-mono">attendance.acme.com</span>.
+          </p>
+        )}
+        <Can perm="tenants.manage">
+          <div className="pt-3">
+            <Button size="sm" variant="outline" onClick={() => setEditDomain(true)}>
+              <Globe className="h-3 w-3 mr-1.5" />{' '}
+              {hasCustom ? 'Manage domain' : 'Add custom domain'}
+            </Button>
+          </div>
+        </Can>
+      </Section>
+
+      {editAddr && (
+        <SubdomainDrawer
+          tenant={{ id: tenant.id, name: tenant.name, subdomain: sub }}
+          rootDomain={root}
+          onClose={() => setEditAddr(false)}
+          onSaved={(msg) => {
+            setEditAddr(false);
+            onToast(msg);
+            onReload();
+          }}
+          onError={(msg) => onToast(msg, 'error')}
+        />
+      )}
+
+      {editDomain && (
+        <CustomDomainDrawer
+          tenant={{
+            id: tenant.id,
+            name: tenant.name,
+            customDomain: dom.customDomain ?? null,
+            customDomainStatus: customStatus,
+            customDomainToken: dom.customDomainToken ?? null,
+          }}
+          onClose={() => setEditDomain(false)}
+          onChanged={(msg) => {
+            onToast(msg);
+            onReload();
+          }}
+          onError={(msg) => onToast(msg, 'error')}
+        />
+      )}
+    </div>
+  );
+}
+
+function SubdomainDrawer({
+  tenant,
+  rootDomain,
+  onClose,
+  onSaved,
+  onError,
+}: {
+  tenant: { id: number; name: string; subdomain: string | null };
+  rootDomain: string;
+  onClose: () => void;
+  onSaved: (msg: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const [value, setValue] = useState(tenant.subdomain ?? '');
+  const [check, setCheck] = useState<CheckState>({ status: 'idle' });
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => ev.key === 'Escape' && onClose();
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    const v = value.trim();
+    if (!v || v === tenant.subdomain) {
+      setCheck({ status: 'idle' });
+      return;
+    }
+    setCheck({ status: 'checking' });
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/tenant-management/subdomain/check?value=${encodeURIComponent(v)}&excludeTenantId=${tenant.id}`,
+          { cache: 'no-store' },
+        );
+        const d = (await res.json()) as {
+          available: boolean;
+          normalized: string | null;
+          reason?: string;
+        };
+        if (d.available && d.normalized) setCheck({ status: 'ok', normalized: d.normalized });
+        else setCheck({ status: 'bad', reason: d.reason || 'Unavailable.' });
+      } catch {
+        setCheck({ status: 'idle' });
+      }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [value, tenant.subdomain, tenant.id]);
+
+  const dirty = !!value.trim() && value.trim() !== tenant.subdomain;
+  const canSave = dirty && check.status === 'ok' && !saving;
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/tenant-management/${tenant.id}/subdomain`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subdomain: value.trim() }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d?.error?.message || 'Failed to update subdomain.');
+      onSaved(`${tenant.name} is now at ${d.subdomain}.${rootDomain}.`);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Failed to update subdomain.');
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="absolute inset-0 bg-black/70 backdrop-blur-sm"
+        onClick={onClose}
+        aria-hidden
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="relative h-full w-full max-w-md bg-card border-l border-border shadow-2xl flex flex-col animate-in slide-in-from-right-[100%] duration-300"
+      >
+        <div className="p-4 border-b border-border/60 flex items-center justify-between bg-muted/20">
+          <h2 className="text-sm font-bold text-foreground">Change workspace address</h2>
+          <button
+            onClick={onClose}
+            className="p-1 rounded-md text-muted-foreground hover:text-foreground"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="p-4 space-y-3 flex-1">
+          <p className="text-[11px] text-muted-foreground">
+            {tenant.name} — changing the address updates its workspace URL immediately.
+          </p>
+          <div className="space-y-1">
+            <label className="text-xs font-semibold text-foreground mb-1 block">Subdomain</label>
+            <div className="flex items-center rounded-lg border border-border bg-background focus-within:ring-2 focus-within:ring-ring">
+              <input
+                value={value}
+                onChange={(e) => setValue(e.target.value.toLowerCase())}
+                placeholder="acme"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-10 min-w-0 flex-1 rounded-l-lg bg-transparent px-3 text-sm outline-none"
+              />
+              <span className="shrink-0 px-3 text-xs text-muted-foreground">.{rootDomain}</span>
+            </div>
+            <div className="flex min-h-[16px] items-center gap-1 text-[11px]">
+              {check.status === 'checking' && (
+                <span className="text-muted-foreground">Checking…</span>
+              )}
+              {check.status === 'ok' && (
+                <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                  <Check className="h-3 w-3" /> Available
+                </span>
+              )}
+              {check.status === 'bad' && (
+                <span className="flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                  <X className="h-3 w-3" /> {check.reason}
+                </span>
+              )}
+              {check.status === 'idle' && !dirty && (
+                <span className="text-muted-foreground">Current address.</span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="border-t border-border/60 bg-muted/20 p-3 flex justify-end gap-2">
+          <Button size="sm" variant="outline" onClick={onClose} disabled={saving}>
+            Cancel
+          </Button>
+          <Button size="sm" onClick={() => void save()} disabled={!canSave}>
+            {saving ? 'Saving…' : 'Save address'}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CustomDomainDrawer({
+  tenant,
+  onClose,
+  onChanged,
+  onError,
+}: {
+  tenant: {
+    id: number;
+    name: string;
+    customDomain: string | null;
+    customDomainStatus: string;
+    customDomainToken: string | null;
+  };
+  onClose: () => void;
+  onChanged: (msg: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const [domain, setDomain] = useState(tenant.customDomain ?? '');
+  const [status, setStatus] = useState(tenant.customDomainStatus ?? 'NONE');
+  const [record, setRecord] = useState<{ name: string; value: string } | null>(
+    tenant.customDomain && tenant.customDomainToken
+      ? { name: `_techive-verify.${tenant.customDomain}`, value: tenant.customDomainToken }
+      : null,
+  );
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => ev.key === 'Escape' && onClose();
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const call = async (path: string, method: 'POST' | 'DELETE', body?: unknown): Promise<any> => {
+    const res = await fetch(`/api/tenant-management/${tenant.id}/${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(d?.error?.message || 'Request failed.');
+    return d;
+  };
+
+  const add = async () => {
+    setBusy(true);
+    try {
+      const d = await call('custom-domain', 'POST', { domain: domain.trim() });
+      setStatus(d.status);
+      setRecord(d.dnsRecord);
+      onChanged(`Custom domain ${d.domain} registered — add the DNS record, then verify.`);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const verify = async () => {
+    setBusy(true);
+    try {
+      const d = await call('custom-domain/verify', 'POST');
+      setStatus(d.status);
+      onChanged(
+        d.verified ? 'Ownership verified — you can now activate.' : 'DNS record not found yet.',
+      );
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activate = async () => {
+    setBusy(true);
+    try {
+      await call('custom-domain/activate', 'POST');
+      setStatus('ACTIVE');
+      onChanged('Custom domain activated.');
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await call('custom-domain', 'DELETE');
+      onChanged('Custom domain removed.');
+      onClose();
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Failed.');
+      setBusy(false);
+    }
+  };
+
+  const hasDomain = status !== 'NONE' && !!tenant.customDomain;
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="absolute inset-0 bg-black/70 backdrop-blur-sm"
+        onClick={onClose}
+        aria-hidden
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="relative h-full w-full max-w-md bg-card border-l border-border shadow-2xl flex flex-col animate-in slide-in-from-right-[100%] duration-300"
+      >
+        <div className="p-4 border-b border-border/60 flex items-center justify-between bg-muted/20">
+          <h2 className="text-sm font-bold text-foreground">Custom domain — {tenant.name}</h2>
+          <button
+            onClick={onClose}
+            className="p-1 rounded-md text-muted-foreground hover:text-foreground"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3 flex-1 overflow-y-auto">
+          {!hasDomain ? (
+            <div className="space-y-2">
+              <label className="text-xs font-semibold text-foreground mb-1 block">Domain</label>
+              <input
+                value={domain}
+                onChange={(e) => setDomain(e.target.value.toLowerCase())}
+                placeholder="attendance.acme.com"
+                autoCapitalize="none"
+                spellCheck={false}
+                className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                A TLS certificate is issued at the edge once the domain is active (ops-managed).
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex items-center gap-2 text-sm">
+                <span className="font-mono text-foreground break-all">{tenant.customDomain}</span>
+                <Badge
+                  variant="outline"
+                  className={`text-[10px] ${status === 'ACTIVE' ? 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30' : ''}`}
+                >
+                  {status}
+                </Badge>
+              </div>
+
+              {record && status !== 'ACTIVE' && (
+                <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs">
+                  <p className="mb-2 font-medium text-foreground">
+                    Add this DNS record to prove ownership:
+                  </p>
+                  <div className="space-y-1 font-mono text-[11px]">
+                    <div>
+                      <span className="text-muted-foreground">Type:</span> TXT
+                    </div>
+                    <div className="break-all">
+                      <span className="text-muted-foreground">Name:</span> {record.name}
+                    </div>
+                    <div className="break-all">
+                      <span className="text-muted-foreground">Value:</span> {record.value}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {status === 'FAILED' && (
+                <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                  The TXT record wasn&rsquo;t found. DNS can take a while to propagate — try again
+                  shortly.
+                </p>
+              )}
+              {status === 'ACTIVE' && (
+                <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                  Live — the workspace is reachable at https://{tenant.customDomain}.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="border-t border-border/60 bg-muted/20 p-3 flex flex-wrap items-center justify-end gap-2">
+          {hasDomain && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="mr-auto text-rose-600"
+              onClick={() => void remove()}
+              disabled={busy}
+            >
+              Remove
+            </Button>
+          )}
+          {!hasDomain && (
+            <Button size="sm" onClick={() => void add()} disabled={busy || !domain.trim()}>
+              {busy ? 'Saving…' : 'Add domain'}
+            </Button>
+          )}
+          {hasDomain && (status === 'PENDING' || status === 'FAILED') && (
+            <Button size="sm" onClick={() => void verify()} disabled={busy}>
+              {busy ? 'Checking…' : 'Verify DNS'}
+            </Button>
+          )}
+          {hasDomain && status === 'VERIFIED' && (
+            <Button size="sm" onClick={() => void activate()} disabled={busy}>
+              {busy ? 'Activating…' : 'Activate'}
+            </Button>
+          )}
         </div>
       </div>
     </div>

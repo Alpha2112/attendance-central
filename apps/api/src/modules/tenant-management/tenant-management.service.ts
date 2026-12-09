@@ -162,7 +162,9 @@ export class TenantManagementService {
   private normalizeDomain(domain: string): string {
     const d = (domain || '').trim().toLowerCase().replace(/\.$/, '');
     if (!TenantManagementService.DOMAIN_RE.test(d)) {
-      throw new BadRequestException('Enter a valid fully-qualified domain (e.g. attendance.acme.com).');
+      throw new BadRequestException(
+        'Enter a valid fully-qualified domain (e.g. attendance.acme.com).',
+      );
     }
     return d;
   }
@@ -181,7 +183,8 @@ export class TenantManagementService {
       'SELECT id FROM tenants WHERE custom_domain = ? AND id <> ? LIMIT 1',
       [normalized, tenantId],
     )) as any[];
-    if (clash[0]) throw new BadRequestException('That domain is already assigned to another tenant.');
+    if (clash[0])
+      throw new BadRequestException('That domain is already assigned to another tenant.');
 
     const token = `techive-verify=${randomBytes(16).toString('hex')}`;
     await this.db.query(
@@ -251,10 +254,9 @@ export class TenantManagementService {
     if (tenant.custom_domain_status !== 'VERIFIED' && tenant.custom_domain_status !== 'ACTIVE') {
       throw new BadRequestException('Verify domain ownership before activating.');
     }
-    await this.db.query(
-      `UPDATE tenants SET custom_domain_status = 'ACTIVE' WHERE id = ?`,
-      [tenantId],
-    );
+    await this.db.query(`UPDATE tenants SET custom_domain_status = 'ACTIVE' WHERE id = ?`, [
+      tenantId,
+    ]);
     this.recordAudit(
       user,
       'TENANT_CUSTOM_DOMAIN_ACTIVATED',
@@ -265,10 +267,7 @@ export class TenantManagementService {
   }
 
   /** Removes a tenant's custom domain entirely. */
-  public async removeCustomDomain(
-    user: AuthUser,
-    tenantId: number,
-  ): Promise<{ ok: true }> {
+  public async removeCustomDomain(user: AuthUser, tenantId: number): Promise<{ ok: true }> {
     this.assertPlatform(user);
     const tenant = await this.tenantRow(tenantId);
     await this.db.query(
@@ -509,6 +508,12 @@ export class TenantManagementService {
         suspendedAt: t.suspended_at,
         archivedAt: t.archived_at,
         createdAt: t.created_at,
+      },
+      domain: {
+        subdomain: t.subdomain ?? null,
+        customDomain: t.custom_domain ?? null,
+        customDomainStatus: t.custom_domain_status ?? 'NONE',
+        customDomainToken: t.custom_domain_token ?? null,
       },
       organizations: orgs,
       users,

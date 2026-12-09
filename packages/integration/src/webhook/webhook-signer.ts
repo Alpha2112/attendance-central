@@ -26,6 +26,12 @@ const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'he
  * on demand from `WEBHOOK_SIGNING_MASTER_KEY`, so the key shown to operators is
  * exactly the key used to sign real deliveries (honors ADR-007 / AGENTS.md §7).
  *
+ * Keys are derived from a stable per-integration `keyRef` (string) rather than the
+ * auto-increment id, so the key survives edits and is decoupled from the database
+ * PK. For integrations created before this change, `keyRef` is the id as a string
+ * (`"12"`), which produces exactly the same key as the old numeric derivation — so
+ * a numeric and a string ref of the same value are interchangeable.
+ *
  * The signed content is always `${timestamp}.${rawBody}`.
  */
 export class WebhookSigner {
@@ -36,26 +42,26 @@ export class WebhookSigner {
   }
 
   /** Hex HMAC-SHA256 secret for an integration (shared secret the receiver also holds). */
-  public hmacSecret(integrationId: number): string {
+  public hmacSecret(keyRef: string | number): string {
     return crypto
       .createHmac('sha256', this.masterKey)
-      .update(`webhook:integration:${integrationId}`)
+      .update(`webhook:integration:${keyRef}`)
       .digest('hex');
   }
 
   /** Deterministic Ed25519 private key for an integration, derived from a seed. */
-  public ed25519PrivateKey(integrationId: number): crypto.KeyObject {
+  public ed25519PrivateKey(keyRef: string | number): crypto.KeyObject {
     const seed = crypto
       .createHmac('sha256', this.masterKey)
-      .update(`webhook:ed25519:${integrationId}`)
+      .update(`webhook:ed25519:${keyRef}`)
       .digest(); // 32 bytes
     const der = Buffer.concat([ED25519_PKCS8_PREFIX, seed]);
     return crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
   }
 
   /** Public key material for an integration's Ed25519 keypair (safe to share). */
-  public ed25519PublicKey(integrationId: number): Ed25519PublicKeyMaterial {
-    const pub = crypto.createPublicKey(this.ed25519PrivateKey(integrationId));
+  public ed25519PublicKey(keyRef: string | number): Ed25519PublicKeyMaterial {
+    const pub = crypto.createPublicKey(this.ed25519PrivateKey(keyRef));
     const pem = pub.export({ format: 'pem', type: 'spki' }).toString();
     const der = pub.export({ format: 'der', type: 'spki' });
     // The raw 32-byte key is the trailing bytes of the SPKI DER encoding.
@@ -69,7 +75,7 @@ export class WebhookSigner {
 
   /** Signs `${timestamp}.${payload}` for the integration using the requested algorithm. */
   public sign(
-    integrationId: number,
+    keyRef: string | number,
     authType: string | undefined,
     payload: string,
     timestamp: string,
@@ -79,13 +85,13 @@ export class WebhookSigner {
 
     if (algorithm === 'ED25519') {
       const signature = crypto
-        .sign(null, Buffer.from(signedContent), this.ed25519PrivateKey(integrationId))
+        .sign(null, Buffer.from(signedContent), this.ed25519PrivateKey(keyRef))
         .toString('base64');
       return { header: `ed25519=${signature}`, algorithm };
     }
 
     const hmac = crypto
-      .createHmac('sha256', this.hmacSecret(integrationId))
+      .createHmac('sha256', this.hmacSecret(keyRef))
       .update(signedContent)
       .digest('hex');
     return { header: `sha256=${hmac}`, algorithm };

@@ -16,6 +16,8 @@ export interface WebhookDeliveryResult {
 
 export interface IntegrationSubscriptionDetails {
   id: number;
+  /** Stable signing-key reference (decoupled from the PK). Falls back to `id`. */
+  signingKeyRef?: string | null;
   organizationId: string;
   /** Optional tenant id injected into the delivered payload as `tenantId`. */
   tenantId?: string | null;
@@ -62,7 +64,7 @@ export class WebhookDispatcher {
     // 1. Sign the payload with the integration's derived key (HMAC or Ed25519).
     //    Nothing is stored; the key is recomputable from the master key.
     const { header: signature, algorithm } = this.signer.sign(
-      integration.id,
+      integration.signingKeyRef ?? integration.id,
       integration.authType,
       payloadStr,
       timestamp,

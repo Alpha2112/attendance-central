@@ -43,7 +43,11 @@ export class PaymentsService {
   }
 
   /** Start a checkout for the caller's tenant. Returns the (simulated) checkout URL. */
-  public async initiate(user: AuthUser, dto: InitiatePaymentDto): Promise<Record<string, unknown>> {
+  public async initiate(
+    user: AuthUser,
+    dto: InitiatePaymentDto,
+    origin?: string,
+  ): Promise<Record<string, unknown>> {
     // Charge the ACTIVE tenant: a platform admin on a tenant workspace host pays
     // for THAT workspace; a true tenant and an unconfined platform admin pay their own.
     const tenantId = resolveWriteTenantId(toTenantContext(user), user.tenantId);
@@ -66,13 +70,21 @@ export class PaymentsService {
     const tenantRows = (await this.db.query('SELECT name FROM tenants WHERE id = ? LIMIT 1', [
       tenantId,
     ])) as any[];
+    // The simulated checkout + return pages must live on the SAME origin the user
+    // is on (their workspace host), so the session cookie travels with them.
+    // Prefer the browser's origin (forwarded by the dashboard proxy); fall back to
+    // APP_BASE_URL for legacy/localhost or non-proxied callers.
+    const appBase = (origin || process.env['APP_BASE_URL'] || 'http://localhost:3001').replace(
+      /\/+$/,
+      '',
+    );
     const init = await provider.initialize({
       txRef,
       amount,
       currency,
       email: user.email,
       tenantName: tenantRows[0]?.name ?? 'Tenant',
-      returnUrl: `${(process.env['APP_BASE_URL'] || 'http://localhost:3001').replace(/\/+$/, '')}/payment/callback?txRef=${txRef}`,
+      returnUrl: `${appBase}/payment/callback?txRef=${txRef}`,
       callbackUrl: `${(process.env['API_PUBLIC_URL'] || '').replace(/\/+$/, '')}/api/v1/payments/webhook/${provider.code.toLowerCase()}`,
     });
 

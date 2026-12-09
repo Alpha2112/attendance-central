@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { UnauthorizedException } from '@nestjs/common';
+import { UnauthorizedException, ForbiddenException, NotFoundException } from '@nestjs/common';
 
 /**
  * Phase C — cross-subdomain sign-in handoff. Covers destination resolution
@@ -40,9 +40,25 @@ const base = {
   permissions: [],
   organizationId: 1,
 };
-const PLATFORM = { ...base, tenantId: 1, tenantSubdomain: 'techive', scope: 'PLATFORM' as const };
+// Switching workspaces requires the `workspaces.switch` permission (super-admin).
+const PLATFORM = {
+  ...base,
+  tenantId: 1,
+  tenantSubdomain: 'techive',
+  scope: 'PLATFORM' as const,
+  permissions: ['workspaces.switch'],
+};
 const TENANT = { ...base, tenantId: 9, tenantSubdomain: 'acme', scope: 'TENANT' as const };
 const TENANT_NO_SUB = { ...base, tenantId: 9, tenantSubdomain: null, scope: 'TENANT' as const };
+// A (hypothetical) tenant-scoped holder of the switch permission — used to cover
+// the own-vs-other ownership branch independently of the permission gate.
+const TENANT_SWITCH = {
+  ...base,
+  tenantId: 9,
+  tenantSubdomain: 'acme',
+  scope: 'TENANT' as const,
+  permissions: ['workspaces.switch'],
+};
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -65,6 +81,80 @@ describe('AuthService.issueHandoff — destination resolution', () => {
     h.issue.mockResolvedValue('TICKET3');
     const out = await svc().issueHandoff(TENANT_NO_SUB as any);
     expect(out.destination).toEqual({ kind: 'legacy', subdomain: null });
+  });
+});
+
+describe('AuthService.issueHandoff — target authorization (workspace switch)', () => {
+  const found = (id: number, name: string) => db.query.mockResolvedValue([{ id, name }]) as unknown;
+
+  it('platform admin may open the admin workspace', async () => {
+    h.issue.mockResolvedValue('T');
+    const out = await svc().issueHandoff(PLATFORM as any, { kind: 'admin' });
+    expect(out.destination).toEqual({ kind: 'admin', subdomain: null });
+  });
+
+  it('a user without workspaces.switch cannot switch at all (no ticket, audited)', async () => {
+    await expect(
+      svc().issueHandoff(TENANT as any, { kind: 'tenant', subdomain: 'acme' }),
+    ).rejects.toThrow(ForbiddenException);
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'WORKSPACE_SWITCH', status: 'FAILED' }),
+    );
+  });
+
+  it('a tenant-scoped holder is still forbidden from the admin workspace (audited)', async () => {
+    await expect(svc().issueHandoff(TENANT_SWITCH as any, { kind: 'admin' })).rejects.toThrow(
+      ForbiddenException,
+    );
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'WORKSPACE_SWITCH', status: 'FAILED' }),
+    );
+  });
+
+  it('platform admin may switch into any existing tenant (audited SUCCESS)', async () => {
+    found(22, 'Globex');
+    h.issue.mockResolvedValue('T');
+    const out = await svc().issueHandoff(PLATFORM as any, { kind: 'tenant', subdomain: 'globex' });
+    expect(out.destination).toEqual({ kind: 'tenant', subdomain: 'globex' });
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'WORKSPACE_SWITCH',
+        status: 'SUCCESS',
+        resourceId: 'globex',
+        tenantId: 22,
+      }),
+    );
+  });
+
+  it('platform admin switching to an unknown tenant is 404 (no ticket)', async () => {
+    db.query.mockResolvedValue([]);
+    await expect(
+      svc().issueHandoff(PLATFORM as any, { kind: 'tenant', subdomain: 'ghost' }),
+    ).rejects.toThrow(NotFoundException);
+    expect(h.issue).not.toHaveBeenCalled();
+  });
+
+  it('a permitted tenant-scoped holder may switch into their OWN workspace', async () => {
+    found(9, 'Acme');
+    h.issue.mockResolvedValue('T');
+    const out = await svc().issueHandoff(TENANT_SWITCH as any, {
+      kind: 'tenant',
+      subdomain: 'acme',
+    });
+    expect(out.destination).toEqual({ kind: 'tenant', subdomain: 'acme' });
+  });
+
+  it('a permitted tenant-scoped holder still cannot switch into another tenant (404, audited)', async () => {
+    found(22, 'Globex'); // the other tenant exists, but it is not theirs
+    await expect(
+      svc().issueHandoff(TENANT_SWITCH as any, { kind: 'tenant', subdomain: 'globex' }),
+    ).rejects.toThrow(NotFoundException);
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'WORKSPACE_SWITCH', status: 'FAILED' }),
+    );
   });
 });
 

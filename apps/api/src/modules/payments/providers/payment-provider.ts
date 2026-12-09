@@ -64,7 +64,16 @@ abstract class SimulatedProvider implements PaymentProvider {
   async initialize(p: PaymentInitParams): Promise<PaymentInitResult> {
     // TODO(real gateway): when `configured`, call the provider's initialize API
     // here and return its hosted checkout URL instead of the simulated page.
-    const url = `${appBaseUrl()}/payment/checkout?txRef=${encodeURIComponent(p.txRef)}`;
+    // The simulated checkout lives on the SAME origin the customer returns to
+    // (their workspace host), so their session cookie travels with them. We
+    // derive it from returnUrl; appBaseUrl() is only a last-resort fallback.
+    let base = appBaseUrl();
+    try {
+      base = new URL(p.returnUrl).origin;
+    } catch {
+      /* keep the fallback */
+    }
+    const url = `${base}/payment/checkout?txRef=${encodeURIComponent(p.txRef)}`;
     return { checkoutUrl: url, simulated: true };
   }
 

@@ -22,6 +22,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { StatTile } from '@/components/stat-tile';
+import { copyText } from '@/lib/clipboard';
 import {
   Table,
   TableBody,
@@ -147,7 +148,7 @@ export default function LiveStreamPage() {
   };
 
   const handleCopyFingerprint = (hash: string) => {
-    navigator.clipboard.writeText(hash);
+    void copyText(hash);
     setCopiedFingerprint(true);
     setTimeout(() => setCopiedFingerprint(false), 2000);
   };

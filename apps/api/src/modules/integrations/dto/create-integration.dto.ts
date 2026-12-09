@@ -50,6 +50,13 @@ export class CreateIntegrationDto {
   @ApiPropertyOptional({ example: 'ACTIVE', enum: ['ACTIVE', 'PAUSED', 'DISABLED'] })
   status?: string;
 
+  @ApiPropertyOptional({
+    example: 'AWAITING_RECEIVER_REGISTRATION',
+    description:
+      'Guided-setup lifecycle state to start at. Omit for the classic flow (defaults to CONFIGURED). The wizard passes AWAITING_RECEIVER_REGISTRATION.',
+  })
+  setupStatus?: string;
+
   // ---- Routing filters (only this company's punches, optionally narrowed) ----
 
   @ApiPropertyOptional({

@@ -26,6 +26,7 @@ import { DashboardModule } from './modules/dashboard/dashboard.module.js';
 import { PaymentsModule } from './modules/payments/payments.module.js';
 import { ActivationCodesModule } from './modules/activation-codes/activation-codes.module.js';
 import { PlatformModule } from './modules/platform/platform.module.js';
+import { WorkspacesModule } from './modules/workspaces/workspaces.module.js';
 
 @Module({
   imports: [
@@ -65,6 +66,8 @@ import { PlatformModule } from './modules/platform/platform.module.js';
     // SaaS Phase 6 — super-admin platform: analytics, audit, health, settings,
     // read-only impersonation.
     PlatformModule,
+    // Global Workspace Switcher — read-only workspace discovery for the switcher.
+    WorkspacesModule,
   ],
 })
 export class AppModule {}

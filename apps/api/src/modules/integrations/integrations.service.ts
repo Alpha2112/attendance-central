@@ -2,7 +2,7 @@
 // RowDataPacket/ResultSetHeader constraint (mysql2 is not a direct dependency of
 // this app), matching the convention used across the API's data-access code.
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { Injectable, Inject, NotFoundException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, BadRequestException } from '@nestjs/common';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -10,6 +10,7 @@ import { DatabaseClient } from '@attendance/database';
 import { WebhookSigner } from '@attendance/integration';
 import { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
+import { AuditService } from '../audit/audit.service.js';
 import { CreateIntegrationDto } from './dto/create-integration.dto.js';
 import { UpdateIntegrationDto } from './dto/update-integration.dto.js';
 import { type TenantContext } from '../auth/auth.types.js';
@@ -19,6 +20,21 @@ import { tenantScope, resolveWriteTenantId, activeTenantScope } from '../auth/te
 const ORG_ID = 1;
 const DEFAULT_EVENT_TYPE = 'attendance.normalized.v1';
 
+// Guided-setup lifecycle. `SETUP_FLOW` is the ordered happy path (used to reject
+// backward moves); terminal states sit outside it and are always reachable.
+export const SETUP_FLOW = [
+  'DRAFT',
+  'SENDER_CREATED',
+  'AWAITING_RECEIVER_REGISTRATION',
+  'RECEIVER_REGISTERED',
+  'AWAITING_ENDPOINT_CONFIGURATION',
+  'CONFIGURED',
+  'VERIFYING',
+  'ACTIVE',
+] as const;
+export const SETUP_TERMINAL = ['FAILED', 'DISABLED', 'REVOKED'] as const;
+const SETUP_ALL: string[] = [...SETUP_FLOW, ...SETUP_TERMINAL];
+
 export interface IntegrationListItem {
   id: number;
   name: string;
@@ -26,6 +42,7 @@ export interface IntegrationListItem {
   endpointUrl: string;
   authType: string;
   status: string;
+  setupStatus: string;
   eventTypes: string[];
   todayCount: number;
   todaySuccess: number;
@@ -42,29 +59,70 @@ export class IntegrationsService {
   constructor(
     @Inject(DatabaseClient) private readonly db: DatabaseClient,
     @Inject(LOGGER_TOKEN) private readonly logger: AppLogger,
+    @Inject(AuditService) private readonly audit: AuditService,
   ) {}
 
+  /** Records an integration-management action to the audit trail (fire-and-forget). */
+  private auditAction(
+    tenant: TenantContext | undefined,
+    action: string,
+    resourceId: number,
+    description: string,
+  ): void {
+    this.audit.record({
+      tenantId: tenant?.tenantId ?? null,
+      actorType: 'USER',
+      actorId: String(tenant?.userId ?? 'system'),
+      action,
+      module: 'Outbound & Telemetry',
+      description,
+      resourceType: 'integration',
+      resourceId: String(resourceId),
+      status: 'SUCCESS',
+    });
+  }
+
   /** Deterministic per-integration HMAC signing secret (derived, never stored). */
-  public signingSecret(integrationId: number): string {
-    return this.signer.hmacSecret(integrationId);
+  public signingSecret(keyRef: string | number): string {
+    return this.signer.hmacSecret(keyRef);
   }
 
   /** Signs `${timestamp}.${payload}` for an integration using its configured algorithm. */
   private computeSignature(
-    integrationId: number,
+    keyRef: string | number,
     authType: string,
     payload: string,
     timestamp: string,
   ): string {
-    return this.signer.sign(integrationId, authType, payload, timestamp).header;
+    return this.signer.sign(keyRef, authType, payload, timestamp).header;
   }
 
-  private sampleEvent(): Record<string, unknown> {
+  /**
+   * The stable signing-key reference for an integration row. Uses the immutable
+   * `signing_key_ref` (decoupled from the PK); falls back to the id for any row
+   * not yet backfilled, which yields the identical legacy key.
+   */
+  private keyRefOf(row: Record<string, unknown>): string {
+    const ref = row['signing_key_ref'];
+    return ref != null && String(ref).trim() !== '' ? String(ref) : String(row['id']);
+  }
+
+  /**
+   * A representative normalized punch for examples and test dispatches. The
+   * routing identifiers (`organizationId` / `tenantId`) mirror what THIS
+   * integration actually sends live — its configured payload identifiers — so a
+   * test routes on the receiver exactly like real traffic. An identifier that
+   * isn't configured is omitted (the receiver then matches a "no identifier"
+   * integration), rather than being forced to a hardcoded organization.
+   */
+  private sampleEvent(ids?: {
+    organizationId?: string | null;
+    tenantId?: string | null;
+  }): Record<string, unknown> {
     const now = new Date();
-    return {
+    const event: Record<string, unknown> = {
       eventId: crypto.randomUUID(),
       schemaVersion: 1,
-      organizationId: 'ORG-TECHIVE',
       employeeId: 'EMP-0001',
       deviceId: 'SUP-GSDK-01',
       vendor: 'SUPREMA',
@@ -79,6 +137,26 @@ export class IntegrationsService {
         .update(`EMP-0001:${now.toISOString()}`)
         .digest('hex'),
     };
+    if (ids?.organizationId != null && ids.organizationId !== '') {
+      event['organizationId'] = ids.organizationId;
+    }
+    if (ids?.tenantId != null && ids.tenantId !== '') {
+      event['tenantId'] = ids.tenantId;
+    }
+    return event;
+  }
+
+  /** The identifiers this integration is configured to send (what the receiver matches on). */
+  private payloadIdentifiers(row: Record<string, unknown>): {
+    organizationId: string | null;
+    tenantId: string | null;
+  } {
+    const org = row['payload_organization_id'];
+    const tid = row['payload_tenant_id'];
+    return {
+      organizationId: org != null && String(org).trim() !== '' ? String(org) : null,
+      tenantId: tid != null && String(tid).trim() !== '' ? String(tid) : null,
+    };
   }
 
   public async list(tenant?: TenantContext): Promise<IntegrationListItem[]> {
@@ -87,7 +165,7 @@ export class IntegrationsService {
     const scope = tenant ? tenantScope(tenant, 'i.tenant_id') : { clause: '', params: [] };
     const where = scope.clause ? `WHERE ${scope.clause}` : '';
     const rows = await this.db.query<any[]>(
-      `SELECT i.id, i.name, i.target_type, i.endpoint_url, i.auth_type, i.status,
+      `SELECT i.id, i.name, i.target_type, i.endpoint_url, i.auth_type, i.status, i.setup_status,
         (SELECT COUNT(*) FROM delivery_attempts da WHERE da.integration_id = i.id AND da.created_at >= CURDATE()) AS today_count,
         (SELECT COUNT(*) FROM delivery_attempts da WHERE da.integration_id = i.id AND da.created_at >= CURDATE() AND da.status = 'SUCCESS') AS today_success,
         (SELECT ROUND(AVG(da.latency_ms)) FROM delivery_attempts da WHERE da.integration_id = i.id AND da.latency_ms IS NOT NULL AND da.created_at >= DATE_SUB(NOW(), INTERVAL 1 DAY)) AS avg_latency
@@ -110,6 +188,7 @@ export class IntegrationsService {
         endpointUrl: String(r['endpoint_url']),
         authType: String(r['auth_type']),
         status: String(r['status']),
+        setupStatus: String(r['setup_status'] ?? 'ACTIVE'),
         eventTypes,
         todayCount,
         todaySuccess,
@@ -204,15 +283,16 @@ export class IntegrationsService {
     const isSigned = authType !== 'NONE';
     const eventTypes = await this.eventTypesFor(id);
     const filterRules = await this.filterRulesFor(id);
-    const sample = this.sampleEvent();
+    const sample = this.sampleEvent(this.payloadIdentifiers(row));
     // Compact JSON is exactly what is sent and signed, so the example body,
     // timestamp and signature below are mutually reproducible by the receiver.
     const payload = JSON.stringify(sample);
     const timestamp = Date.now().toString();
-    const signature = isSigned ? this.computeSignature(id, authType, payload, timestamp) : null;
+    const kr = this.keyRefOf(row);
+    const signature = isSigned ? this.computeSignature(kr, authType, payload, timestamp) : null;
 
-    const hmacKey = isEd25519 ? null : this.signingSecret(id);
-    const ed = isEd25519 ? this.signer.ed25519PublicKey(id) : null;
+    const hmacKey = isEd25519 ? null : this.signingSecret(kr);
+    const ed = isEd25519 ? this.signer.ed25519PublicKey(kr) : null;
 
     const verifySnippet = isEd25519
       ? [
@@ -254,6 +334,7 @@ export class IntegrationsService {
         : null,
       authType: String(row['auth_type']),
       status: String(row['status']),
+      setupStatus: String(row['setup_status'] ?? 'ACTIVE'),
       secretReference: row['secret_reference'] ? String(row['secret_reference']) : null,
       retryLimit: Number(row['retry_limit'] ?? 5),
       timeoutMs: Number(row['timeout_ms'] ?? 10000),
@@ -344,10 +425,24 @@ export class IntegrationsService {
     const orgId = tenant && !activeTenantScope(tenant).all ? tenant.organizationId : ORG_ID;
     const writeTenantId = tenant ? resolveWriteTenantId(tenant, tenant.tenantId) : null;
 
+    // A stable, immutable, id-independent reference the signing key is derived from.
+    // Generated once here; it never changes on edit, so the integration's key is
+    // decoupled from the auto-increment primary key.
+    const signingKeyRef = crypto.randomUUID();
+
+    // The guided wizard creates the integration BEFORE the endpoint is known, so
+    // an empty endpoint is allowed; `setup_status` tracks where the wizard is and
+    // `status` stays non-ACTIVE until activation so the outbox never delivers to a
+    // half-configured integration. The classic drawer flow passes neither and keeps
+    // its existing behaviour (endpoint set, ACTIVE, setup_status CONFIGURED).
+    const setupStatus = SETUP_ALL.includes(String(dto.setupStatus ?? '').toUpperCase())
+      ? String(dto.setupStatus).toUpperCase()
+      : 'CONFIGURED';
+
     const res = await this.db.query<any>(
       `INSERT INTO integrations
-        (organization_id, tenant_id, payload_tenant_id, payload_organization_id, name, target_type, endpoint_url, auth_type, secret_reference, status, retry_limit, timeout_ms, metadata)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (organization_id, tenant_id, payload_tenant_id, payload_organization_id, name, target_type, endpoint_url, auth_type, secret_reference, signing_key_ref, status, setup_status, setup_updated_at, retry_limit, timeout_ms, metadata)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6), ?, ?, ?)`,
       [
         orgId,
         writeTenantId,
@@ -355,10 +450,12 @@ export class IntegrationsService {
         dto.organizationId?.trim() || null,
         dto.name,
         dto.targetType || 'WEBHOOK',
-        dto.endpointUrl,
+        dto.endpointUrl?.trim() || '',
         dto.authType || 'HMAC_SHA256',
         `derived:integration-signing-key`,
+        signingKeyRef,
         dto.status || 'ACTIVE',
+        setupStatus,
         dto.retryLimit ?? 5,
         dto.timeoutMs ?? 10000,
         JSON.stringify({ createdVia: 'dashboard' }),
@@ -375,6 +472,82 @@ export class IntegrationsService {
     }
 
     return this.getDetail(newId, tenant);
+  }
+
+  /**
+   * Advances the guided-setup lifecycle (`setup_status`), the backend source of
+   * truth for wizard progress. Idempotent (re-asserting the current state is a
+   * no-op) and forward-only within the happy path, while terminal states
+   * (FAILED/DISABLED/REVOKED) are always reachable and allow recovery back into
+   * the flow. Reaching ACTIVE also flips `status` to ACTIVE so the outbox begins
+   * delivering; DISABLED/REVOKED stop delivery. Ownership is enforced via getRow.
+   */
+  public async advanceSetup(
+    id: number,
+    to: string,
+    tenant?: TenantContext,
+  ): Promise<Record<string, unknown>> {
+    const target = String(to ?? '').toUpperCase();
+    if (!SETUP_ALL.includes(target)) {
+      throw new BadRequestException(`Unknown setup state "${to}".`);
+    }
+    const row = await this.getRow(id, tenant); // 404s across tenants (ownership)
+    const current = String(row['setup_status'] ?? 'DRAFT').toUpperCase();
+    if (current === target) return this.getDetail(id, tenant); // idempotent
+
+    const ci = (SETUP_FLOW as readonly string[]).indexOf(current);
+    const ti = (SETUP_FLOW as readonly string[]).indexOf(target);
+    // Reject strictly-backward moves inside the happy path (both in-flow and ti<ci).
+    if (ci >= 0 && ti >= 0 && ti < ci) {
+      throw new BadRequestException(`Cannot move setup from ${current} back to ${target}.`);
+    }
+
+    const sets = ['setup_status = ?', 'setup_updated_at = NOW(6)'];
+    const params: unknown[] = [target];
+    // Keep delivery gating (`status`) consistent with lifecycle terminals.
+    if (target === 'ACTIVE') sets.push("status = 'ACTIVE'");
+    else if (target === 'DISABLED' || target === 'REVOKED') sets.push("status = 'DISABLED'");
+    params.push(id);
+
+    await this.db.query(`UPDATE integrations SET ${sets.join(', ')} WHERE id = ?`, params);
+    this.logger.info(
+      { integrationId: id, from: current, to: target },
+      'Integration setup lifecycle advanced',
+    );
+    this.auditAction(
+      tenant,
+      'INTEGRATION_SETUP_ADVANCED',
+      id,
+      `Setup lifecycle: ${current} → ${target}.`,
+    );
+    return this.getDetail(id, tenant);
+  }
+
+  /**
+   * Rotates the signing credentials by assigning a NEW stable `signing_key_ref`
+   * (so a fresh Ed25519 keypair / HMAC secret is derived). Because the receiver
+   * still holds the OLD key, delivery is paused (status PENDING) and the lifecycle
+   * is reset to AWAITING_RECEIVER_REGISTRATION so the operator re-registers the new
+   * credential, then re-verifies. Returns the detail (with the new public key).
+   */
+  public async rotateKey(id: number, tenant?: TenantContext): Promise<Record<string, unknown>> {
+    await this.getRow(id, tenant); // ownership (404 across tenants)
+    const newRef = crypto.randomUUID();
+    await this.db.query(
+      `UPDATE integrations
+         SET signing_key_ref = ?, status = 'PENDING',
+             setup_status = 'AWAITING_RECEIVER_REGISTRATION', setup_updated_at = NOW(6)
+       WHERE id = ?`,
+      [newRef, id],
+    );
+    this.logger.info({ integrationId: id }, 'Integration signing key rotated');
+    this.auditAction(
+      tenant,
+      'INTEGRATION_KEY_ROTATED',
+      id,
+      'Signing credentials rotated; delivery paused until the receiver is re-registered.',
+    );
+    return this.getDetail(id, tenant);
   }
 
   /** Updates an existing integration's endpoint, signing mode, status, retry/timeout, events, filters. */
@@ -451,13 +624,14 @@ export class IntegrationsService {
     const authType = String(row['auth_type'] || 'HMAC_SHA256').toUpperCase();
     const isSigned = authType !== 'NONE';
 
-    const sample = this.sampleEvent();
+    const sample = this.sampleEvent(this.payloadIdentifiers(row));
     const payload = JSON.stringify(sample);
     const timestamp = Date.now().toString();
-    const signature = isSigned ? this.computeSignature(id, authType, payload, timestamp) : null;
+    const kr = this.keyRefOf(row);
+    const signature = isSigned ? this.computeSignature(kr, authType, payload, timestamp) : null;
     const eventId = String(sample['eventId']);
     const signingKeyShown =
-      authType === 'ED25519' ? this.signer.ed25519PublicKey(id).pem : this.signingSecret(id);
+      authType === 'ED25519' ? this.signer.ed25519PublicKey(kr).pem : this.signingSecret(kr);
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -546,8 +720,11 @@ export class IntegrationsService {
     tenant?: TenantContext,
   ): Promise<Record<string, unknown>> {
     // When signing with an existing integration's key, the caller must own it.
+    // In edit mode we also reuse its configured identifiers so the preview routes
+    // exactly like a live delivery.
+    let savedRow: Record<string, unknown> | null = null;
     if (integrationId && integrationId > 0) {
-      await this.getRow(integrationId, tenant);
+      savedRow = await this.getRow(integrationId, tenant);
     }
     const url = (endpointUrl || '').trim();
     if (!/^https?:\/\/.+/i.test(url)) {
@@ -565,21 +742,22 @@ export class IntegrationsService {
     const normalizedAuth = String(authType || 'HMAC_SHA256').toUpperCase();
     const isSigned = normalizedAuth !== 'NONE';
     const provisional = !integrationId || integrationId <= 0;
-    // A deterministic provisional id (0) gives a stable preview key before save.
-    const signId = provisional ? 0 : Number(integrationId);
+    // A deterministic provisional ref ("0") gives a stable preview key before save;
+    // an existing integration signs with its real stable key ref.
+    const signKeyRef = provisional ? '0' : this.keyRefOf(savedRow!);
 
-    const sample = this.sampleEvent();
+    const sample = this.sampleEvent(savedRow ? this.payloadIdentifiers(savedRow) : undefined);
     const payload = JSON.stringify(sample);
     const timestamp = Date.now().toString();
     const eventId = String(sample['eventId']);
     const signature = isSigned
-      ? this.computeSignature(signId, normalizedAuth, payload, timestamp)
+      ? this.computeSignature(signKeyRef, normalizedAuth, payload, timestamp)
       : null;
     const signingKey = !isSigned
       ? null
       : normalizedAuth === 'ED25519'
-        ? this.signer.ed25519PublicKey(signId).pem
-        : this.signingSecret(signId);
+        ? this.signer.ed25519PublicKey(signKeyRef).pem
+        : this.signingSecret(signKeyRef);
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',

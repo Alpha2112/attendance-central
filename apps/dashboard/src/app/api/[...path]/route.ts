@@ -32,6 +32,18 @@ async function proxy(request: NextRequest, segments: string[]): Promise<NextResp
     if (workspace.subdomain) headers['x-workspace-subdomain'] = workspace.subdomain;
   }
 
+  // Forward the browser's origin (the workspace host the user is actually on) so
+  // the backend can build same-origin redirect URLs — e.g. the simulated payment
+  // checkout/callback must stay on this host so the session cookie travels along.
+  const host = request.headers.get('host');
+  if (host) {
+    const proto =
+      request.headers.get('x-forwarded-proto') ||
+      request.nextUrl.protocol.replace(':', '') ||
+      'http';
+    headers['x-dashboard-origin'] = `${proto}://${host}`;
+  }
+
   let body: string | undefined;
   if (method !== 'GET' && method !== 'HEAD') {
     const raw = await request.text();

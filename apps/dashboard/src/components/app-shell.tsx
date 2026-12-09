@@ -9,8 +9,10 @@ import { useAuth } from '@/lib/auth';
 import { ForceChangePassword } from './force-change-password';
 import { FullPageLoader } from './full-page-loader';
 import { TenantWorkspaceGate } from './tenant-workspace-gate';
+import { WorkspaceContextBanner } from './workspace-context-banner';
 import { useHost } from '@/lib/use-host';
-import { ShieldAlert, AlertTriangle, X, Eye, LogOut } from 'lucide-react';
+import { paymentCountdown, type NextPayment } from '@/lib/next-payment';
+import { ShieldAlert, AlertTriangle, X, Eye, LogOut, Clock } from 'lucide-react';
 
 /** Maps a route to the permission required to view it (prefix match for details). */
 const ROUTE_PERMISSIONS: Record<string, string> = {
@@ -31,9 +33,9 @@ const ROUTE_PERMISSIONS: Record<string, string> = {
   '/roles': 'roles.view',
   '/tenant-profile': 'organizations.view',
   '/tenants': 'tenants.manage',
+  '/plans/requests': 'subscriptions.manage',
   '/plans': 'plans.view',
   '/billing': 'dashboard.view',
-  '/platform/domains': 'tenants.manage',
   '/platform/analytics': 'platform.analytics',
   '/platform/health': 'platform.health',
   '/platform/audit': 'platform.audit',
@@ -164,6 +166,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <Sidebar hidePlatformAdmin={isTenantHost} />
         <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-background">
           <Header />
+          <WorkspaceContextBanner />
           <ImpersonationBanner />
           <TenantLimitBanner />
           <main className="flex-1 overflow-y-auto p-4 md:p-6 bg-background/50">
@@ -180,6 +183,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
             )}
           </main>
+          <PaymentCountdownFooter />
         </div>
       </div>
     );
@@ -303,5 +307,68 @@ function TenantLimitBanner() {
         <X className="h-3.5 w-3.5" />
       </button>
     </div>
+  );
+}
+
+/**
+ * Global next-payment countdown (footer). Pinned to the bottom of every
+ * authenticated page for a tenant, it shows how long until the next expected
+ * payment ("Next payment in 12 days", "Payment due today", "Payment overdue"),
+ * rolling over on its own via a minute timer — no refresh needed. It fetches the
+ * tenant's authoritative next-payment date from the server and hides itself
+ * entirely when no recurring payment is due (free plan, cancelled, or no
+ * subscription). Platform admins never see it, matching the limit banner.
+ */
+function PaymentCountdownFooter() {
+  const { user } = useAuth();
+  const [np, setNp] = useState<NextPayment | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const isPlatform = !user || (user as { scope?: string }).scope === 'PLATFORM';
+
+  useEffect(() => {
+    if (isPlatform) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/subscriptions/me', { cache: 'no-store' });
+        if (!res.ok) return;
+        const d = (await res.json()) as { nextPayment?: NextPayment };
+        if (active) setNp(d.nextPayment ?? null);
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isPlatform]);
+
+  // Re-evaluate every minute so the day count rolls over without a page refresh.
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  if (isPlatform) return null;
+  const cd = paymentCountdown(np, new Date(now));
+  if (cd.tone === 'none') return null;
+
+  const toneCls =
+    cd.tone === 'overdue'
+      ? 'text-rose-600 dark:text-rose-400'
+      : cd.tone === 'due'
+        ? 'text-amber-600 dark:text-amber-400'
+        : 'text-muted-foreground';
+  const Icon = cd.tone === 'overdue' ? AlertTriangle : Clock;
+
+  return (
+    <footer className="shrink-0 border-t border-border/60 bg-card/40 px-4 py-1.5">
+      <div className="flex items-center justify-end gap-1.5 text-[11px]">
+        <Icon className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} />
+        <Link href="/billing" className={`font-medium hover:underline ${toneCls}`}>
+          {cd.label}
+        </Link>
+      </div>
+    </footer>
   );
 }
