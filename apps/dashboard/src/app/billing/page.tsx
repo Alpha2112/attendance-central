@@ -18,7 +18,9 @@ import {
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { useAuth } from '@/lib/auth';
 import { paymentCountdown, formatAmount, type NextPayment } from '@/lib/next-payment';
+import { planCardAction } from '@/lib/plan-card';
 
 const REQ_TONE: Record<string, string> = {
   PENDING: 'bg-amber-500/10 text-amber-600 border-amber-500/30',
@@ -26,7 +28,7 @@ const REQ_TONE: Record<string, string> = {
   MORE_INFO: 'bg-blue-500/10 text-blue-600 border-blue-500/30',
   INFO_SUBMITTED: 'bg-violet-500/10 text-violet-600 border-violet-500/30',
   APPROVED: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30',
-  REJECTED: 'bg-rose-500/10 text-rose-600 border-rose-500/30',
+  REJECTED: 'bg-danger-500/10 text-danger-600 border-danger-500/30',
   WITHDRAWN: 'bg-muted text-muted-foreground border-border',
 };
 const REQ_LABEL: Record<string, string> = {
@@ -39,7 +41,7 @@ const reqStatusLabel = (s: string) => REQ_LABEL[s] ?? s;
 const PAY_TONE: Record<string, string> = {
   SUCCESS: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30',
   PENDING: 'bg-amber-500/10 text-amber-600 border-amber-500/30',
-  FAILED: 'bg-rose-500/10 text-rose-600 border-rose-500/30',
+  FAILED: 'bg-danger-500/10 text-danger-600 border-danger-500/30',
   CANCELED: 'bg-muted text-muted-foreground border-border',
 };
 
@@ -88,7 +90,7 @@ function NextPaymentSummary({ np }: { np?: NextPayment | null }) {
     const amt = formatAmount(np);
     const toneCls =
       cd.tone === 'overdue'
-        ? 'text-rose-600'
+        ? 'text-danger-600'
         : cd.tone === 'due'
           ? 'text-amber-600'
           : 'text-foreground';
@@ -130,9 +132,15 @@ export default function BillingPage() {
   const [activations, setActivations] = useState<any[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [pay, setPay] = useState<{ plan: any } | null>(null);
+  const [pay, setPay] = useState<{ plan: any; renew?: boolean } | null>(null);
   const [reqPlan, setReqPlan] = useState<any | null>(null);
   const [respondReq, setRespondReq] = useState<any | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const { can } = useAuth();
+  // Viewing is `billing.view`; changing the plan (pay, request, withdraw,
+  // respond, redeem) is `billing.manage`. Controls stay visible but locked.
+  const canManage = can('billing.manage');
+  const LOCKED_TITLE = 'Requires the "Manage Billing" permission — ask a workspace admin.';
 
   const load = useCallback(async () => {
     try {
@@ -156,7 +164,16 @@ export default function BillingPage() {
   }, []);
   const withdraw = useCallback(
     async (id: number) => {
-      await fetch(`/api/plan-requests/${id}/withdraw`, { method: 'POST' }).catch(() => {});
+      setActionError(null);
+      try {
+        const res = await fetch(`/api/plan-requests/${id}/withdraw`, { method: 'POST' });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          setActionError(d?.error?.message || d?.message || 'Could not withdraw the request.');
+        }
+      } catch {
+        setActionError('Could not reach the server.');
+      }
       void load();
     },
     [load],
@@ -167,7 +184,10 @@ export default function BillingPage() {
   }, [load]);
 
   const e = sub?.entitlements;
-  const hasOpenRequest = requests.some((r) => r.status === 'PENDING' || r.status === 'MORE_INFO');
+  // Same "open" set the server enforces (one in-flight request per workspace).
+  const hasOpenRequest = requests.some((r) =>
+    ['PENDING', 'UNDER_REVIEW', 'MORE_INFO', 'INFO_SUBMITTED'].includes(r.status),
+  );
 
   if (loading) {
     return (
@@ -188,13 +208,38 @@ export default function BillingPage() {
             Manage your subscription, pay, and view invoices.
           </p>
         </div>
-        <Link
-          href="/activate"
-          className="text-xs underline text-muted-foreground hover:text-foreground flex items-center gap-1"
-        >
-          <KeyRound className="h-3.5 w-3.5" /> Have an activation code?
-        </Link>
+        {canManage ? (
+          <Link
+            href="/activate"
+            className="text-xs underline text-muted-foreground hover:text-foreground flex items-center gap-1"
+          >
+            <KeyRound className="h-3.5 w-3.5" /> Have an activation code?
+          </Link>
+        ) : (
+          <span
+            title={LOCKED_TITLE}
+            className="text-xs text-muted-foreground/60 flex items-center gap-1 cursor-not-allowed"
+          >
+            <KeyRound className="h-3.5 w-3.5" /> Have an activation code?
+          </span>
+        )}
       </div>
+
+      {!canManage && (
+        <div className="rounded-lg border border-border/60 bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground">
+          You can view this workspace&apos;s plan and billing history. Changing the plan, paying or
+          redeeming an activation code needs the <strong>Manage Billing</strong> permission — ask a
+          workspace admin.
+        </div>
+      )}
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-danger-500/40 bg-danger-500/10 px-4 py-2.5 text-xs text-danger-600"
+        >
+          {actionError}
+        </div>
+      )}
 
       {/* Current plan */}
       <Card className="border-border/60 bg-card/60">
@@ -257,7 +302,7 @@ export default function BillingPage() {
       {/* Plan picker */}
       <div className="grid md:grid-cols-3 gap-4">
         {plans.map((p) => {
-          const current = e?.planCode === p.code;
+          const { current, locked, renewable, label, showRequestLink } = planCardAction(p, e);
           return (
             <Card
               key={p.id}
@@ -298,16 +343,18 @@ export default function BillingPage() {
                 <Button
                   size="sm"
                   className="w-full font-semibold"
-                  variant={current ? 'outline' : 'default'}
-                  disabled={current}
-                  onClick={() => setPay({ plan: p })}
+                  variant={locked ? 'outline' : 'default'}
+                  disabled={locked || !canManage}
+                  title={!locked && !canManage ? LOCKED_TITLE : undefined}
+                  onClick={() => setPay({ plan: p, renew: renewable })}
                 >
-                  {current ? 'Current plan' : Number(p.priceMonthly) === 0 ? 'Choose' : 'Subscribe'}
+                  {label}
                 </Button>
-                {!current && (
+                {showRequestLink && (
                   <button
                     type="button"
-                    disabled={hasOpenRequest}
+                    disabled={hasOpenRequest || !canManage}
+                    title={!canManage ? LOCKED_TITLE : undefined}
                     onClick={() => setReqPlan(p)}
                     className="w-full text-[11px] text-muted-foreground underline hover:text-foreground disabled:no-underline disabled:opacity-50"
                   >
@@ -460,7 +507,7 @@ export default function BillingPage() {
                       : ac.status === 'ACTIVE'
                         ? 'bg-blue-500/10 text-blue-600 border-blue-500/30'
                         : ac.status === 'REVOKED'
-                          ? 'bg-rose-500/10 text-rose-600 border-rose-500/30'
+                          ? 'bg-danger-500/10 text-danger-600 border-danger-500/30'
                           : 'bg-muted text-muted-foreground border-border';
                   return (
                     <tr key={ac.id} className="border-b border-border/40">
@@ -542,8 +589,10 @@ export default function BillingPage() {
                           {needsInfo && (
                             <button
                               type="button"
+                              disabled={!canManage}
+                              title={!canManage ? LOCKED_TITLE : undefined}
                               onClick={() => setRespondReq(r)}
-                              className="text-[11px] font-semibold text-primary hover:underline"
+                              className="text-[11px] font-semibold text-primary hover:underline disabled:opacity-50 disabled:no-underline disabled:cursor-not-allowed"
                             >
                               Respond
                             </button>
@@ -551,8 +600,10 @@ export default function BillingPage() {
                           {open ? (
                             <button
                               type="button"
+                              disabled={!canManage}
+                              title={!canManage ? LOCKED_TITLE : undefined}
                               onClick={() => void withdraw(r.id)}
-                              className="text-[11px] text-rose-600 hover:underline"
+                              className="text-[11px] text-danger-600 hover:underline disabled:opacity-50 disabled:no-underline disabled:cursor-not-allowed"
                             >
                               Withdraw
                             </button>
@@ -572,7 +623,14 @@ export default function BillingPage() {
         </CardContent>
       </Card>
 
-      {pay && <PayDrawer plan={pay.plan} providers={providers} onClose={() => setPay(null)} />}
+      {pay && (
+        <PayDrawer
+          plan={pay.plan}
+          renew={pay.renew}
+          providers={providers}
+          onClose={() => setPay(null)}
+        />
+      )}
       {reqPlan && (
         <RequestPlanModal
           plan={reqPlan}
@@ -599,10 +657,13 @@ export default function BillingPage() {
 
 function PayDrawer({
   plan,
+  renew = false,
   providers,
   onClose,
 }: {
   plan: any;
+  /** Paying again for the expired current plan. */
+  renew?: boolean;
   providers: any[];
   onClose: () => void;
 }) {
@@ -653,7 +714,9 @@ function PayDrawer({
         className="relative h-full w-full max-w-md bg-card border-l border-border shadow-2xl flex flex-col animate-in slide-in-from-right-[100%] duration-300"
       >
         <div className="p-4 border-b border-border/60 flex items-center justify-between bg-muted/20">
-          <h2 className="text-sm font-bold text-foreground">Subscribe to {plan.name}</h2>
+          <h2 className="text-sm font-bold text-foreground">
+            {renew ? `Renew ${plan.name}` : `Subscribe to ${plan.name}`}
+          </h2>
           <button
             onClick={onClose}
             className="p-1 rounded-md text-muted-foreground hover:text-foreground"

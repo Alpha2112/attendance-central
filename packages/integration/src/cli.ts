@@ -1,6 +1,6 @@
 import { createLogger } from '@attendance/logging';
 import { loadAppConfig } from '@attendance/config';
-import { DatabaseClient } from '@attendance/database';
+import { DatabaseClient, DatabaseHealthIndicator } from '@attendance/database';
 import { RedisClient } from '@attendance/redis';
 import { KafkaClient, KafkaProducer } from '@attendance/kafka';
 import { type RawAttendanceEvent, DeviceVendor, EventSource } from '@attendance/contracts';
@@ -16,6 +16,17 @@ async function main() {
   const logger = createLogger({ serviceName: 'integration-cli', level: 'info' });
 
   const db = new DatabaseClient({ config, logger });
+
+  // Refuse to touch the outbox/integrations on a database that is behind this
+  // build (fail closed with the fix, instead of "Unknown column" mid-run).
+  const schema = await new DatabaseHealthIndicator(db).checkSchema();
+  if (schema.status !== 'up') {
+    logger.error(
+      { required: schema.required, error: schema.error },
+      'Database schema check failed',
+    );
+    process.exit(1);
+  }
   const redisClient = new RedisClient({ config, logger });
   const kafkaClient = new KafkaClient({ config, logger });
   const kafkaProducer = new KafkaProducer(kafkaClient, logger);

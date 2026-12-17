@@ -35,7 +35,7 @@ export class UpdateIntegrationDto {
   @ApiPropertyOptional({ example: 10000 })
   timeoutMs?: number;
 
-  @ApiPropertyOptional({ enum: ['ACTIVE', 'PAUSED', 'DISABLED'] })
+  @ApiPropertyOptional({ enum: ['ACTIVE', 'PENDING', 'PAUSED', 'DISABLED'] })
   status?: string;
 
   @ApiPropertyOptional({ example: 12 })

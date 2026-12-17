@@ -74,7 +74,59 @@ Never log:
 
 ### Human/admin users
 
-Prefer OIDC.
+Prefer OIDC. Current implementation (password + JWT):
+
+- **Workspace sign-in pages.** A tenant's page (`{tenant}.<root>`) accepts only
+  that tenant's own users; the admin page (`admin.<root>`) only platform admins;
+  the central page (`auth.<root>`) everyone, then routes them. A refused account
+  gets the same `401 Invalid email or password.` as a wrong password (checked before
+  status/verification, so nothing is revealed); the reason is audited
+  (`LOGIN_FAILED … may not sign in on the … sign-in page`). Unknown emails run a
+  full scrypt check against a dummy hash (no timing shortcut).
+- **Two-step verification (TOTP, RFC 6238).** The password step returns a
+  single-use 5-minute challenge, never a session. Setup shows a QR code (rendered
+  locally, the secret never leaves the browser/API) plus the key for manual entry;
+  the secret is AES-256-GCM encrypted with `MFA_ENCRYPTION_KEY`; 10 one-time
+  recovery codes are shown once (only SHA-256 hashes stored). Each code is accepted
+  once (last used step stored); a challenge dies after 5 wrong codes; **10
+  consecutive wrong codes lock the account's second step for 15 minutes**
+  (`MFA_LOCKED`); code endpoints are rate limited per client IP.
+  - **Who must use it.** Platform admins: platform setting (Platform → Settings,
+    default on); `PLATFORM_MFA_REQUIRED=true` is a server floor that locks it on and
+    production refuses an explicit `false`. Platform sessions without the `mfa`
+    claim are refused per request. Workspaces: Security page policy `OFF` /
+    `ADMINS` (holders of user/role/security/integration management permissions) /
+    `ALL`, enforced at the member's next sign-in.
+  - **Self-service** (account menu → Two-step sign-in): set up, replace the
+    authenticator (needs a current code; the new secret stays pending until
+    confirmed), regenerate recovery codes (needs an authenticator code), turn off
+    (password + code; refused while policy requires it). Every change revokes the
+    user's other sessions (`sessions_valid_after`), is audited and sends a security
+    email.
+  - **Admin reset** (Security page, `security.reset_mfa`; changing the policy is
+    `security.edit_policy`, viewing `security.view`): needs a reason, the
+    admin's own session must have passed two-step (`MFA_STEP_UP_REQUIRED`),
+    never self, cross-tenant → 404. The user re-enrolls at next sign-in.
+  - **Break-glass** (lost phone + no codes for a platform admin): an operator with
+    database access runs `pnpm --filter @attendance/database mfa:reset <email>
+    --reason "…"` (audited `MFA_RESET`) after verifying the person out of band.
+  - Not implemented: "remember this device", WebAuthn/passkeys, SMS (deliberately).
+- **Tenant workspaces for platform admins** are entered only through the audited
+  workspace switcher: the session minted from the handoff ticket is bound to that
+  workspace (`ws` claim); anything else on a tenant host is `403
+  WORKSPACE_SWITCH_REQUIRED`.
+
+### Dashboard proxy → API trust boundary
+
+The dashboard's `/api` proxy derives the workspace from the Host header and the
+browser IP from the edge (`CLIENT_IP_HEADER`, rightmost `X-Forwarded-For` entry),
+and signs both with `PROXY_SHARED_SECRET` (HMAC-SHA256, 60 s freshness). The API
+verifies on every request (`onRequest` hook) and strips any workspace / client-IP
+header it cannot verify, so a caller that reaches the API directly cannot claim a
+workspace or an IP. Rate limits and audit IPs use the verified browser IP, never a
+client-sent `X-Forwarded-For`. In production a platform admin request with no
+verified workspace is confined to the admin's own tenant (as on the admin host).
+Still keep the API on a private network reachable only by the dashboard server.
 
 ### Machine-to-machine
 
@@ -88,6 +140,22 @@ API keys may be supported with:
 - rotation;
 - rate limits;
 - audit.
+
+### Public organization registration (`/register`)
+
+- `POST /api/v1/register` is public, rate-limited (5/min per client IP) and honours the
+  platform setting `public_registration_enabled`; when it is `'false'` the endpoint returns
+  `403 REGISTRATION_CLOSED`. `GET /api/v1/registration-status` (public) exposes only `{open}`.
+- Creates tenant (PENDING) + root org + user + TENANT_ADMIN in one transaction. Sign-in is
+  refused until the emailed verification token (single-use, 24 h) is redeemed, which
+  activates the tenant (ACTIVE / VERIFIED / EMAIL).
+- Administrator email and workspace address are unique (`uq_users_email`,
+  `uq_tenant_subdomain`); races are mapped to a friendly 400 and the transaction rolls back
+  (no orphan tenant). Organization names may repeat by design.
+- Profile fields are capped at the `tenants` column widths; the time zone must be a valid IANA
+  zone. The public form shares its field components and validators with the platform-admin
+  Provision Tenant wizard (`components/tenant-form`, `lib/tenant-form-validation`).
+- Covered by `apps/api/src/__tests__/registration.spec.ts` and access-matrix section 10.
 
 ---
 

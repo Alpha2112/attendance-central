@@ -7,13 +7,15 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import crypto from 'node:crypto';
-import { DatabaseClient } from '@attendance/database';
+import { DatabaseClient, runInTransaction, bindToConnection } from '@attendance/database';
 import type { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
 import { AuditService } from '../audit/audit.service.js';
 import { type AuthUser } from '../auth/auth.types.js';
 import { toTenantContext } from '../auth/decorators.js';
 import { resolveWriteTenantId, ownsTenantRow } from '../auth/tenant-scope.js';
+import { isPurchasablePlan } from '../plans/plans.service.js';
+import { assertTenantCanSelfServe, selfServiceActivationSql } from './tenant-activation.js';
 import { PaymentProviderRegistry } from './providers/payment-provider.js';
 
 export interface InitiatePaymentDto {
@@ -54,12 +56,17 @@ export class PaymentsService {
     if (tenantId == null)
       throw new BadRequestException('No tenant is associated with your account.');
     if (!dto.planId) throw new BadRequestException('A plan is required.');
+    await assertTenantCanSelfServe(this.db, tenantId);
 
     const planRows = (await this.db.query('SELECT * FROM plans WHERE id = ? LIMIT 1', [
       dto.planId,
     ])) as any[];
     const plan = planRows[0];
-    if (!plan) throw new NotFoundException(`Plan ${dto.planId} not found`);
+    // Self-service checkout only for public, active plans (same 404 as a missing
+    // plan, so hidden plans aren't discoverable). Others are platform-assigned.
+    if (!plan || !isPurchasablePlan(plan)) {
+      throw new NotFoundException(`Plan ${dto.planId} not found`);
+    }
 
     const cycle = dto.billingCycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
     const amount = Number(cycle === 'ANNUAL' ? plan.price_annual : plan.price_monthly);
@@ -106,6 +113,7 @@ export class PaymentsService {
       ],
     );
     this.audit.record({
+      tenantId,
       actorType: 'USER',
       actorId: String(user.id),
       actorName: user.fullName,
@@ -171,6 +179,14 @@ export class PaymentsService {
     if (Number(p.simulated) !== 1) {
       throw new ForbiddenException('This payment uses a live gateway and cannot be simulated.');
     }
+    // Only a PENDING checkout can be completed. A SUCCESS one is an idempotent
+    // no-op; a FAILED/expired one can never be flipped to paid afterwards.
+    if (p.status === 'SUCCESS') return { txRef, status: 'SUCCESS' };
+    if (p.status !== 'PENDING') {
+      throw new BadRequestException(
+        `This payment is ${String(p.status).toLowerCase()} and can no longer be completed. Start a new checkout.`,
+      );
+    }
     if (outcome === 'fail') {
       await this.db.query(
         "UPDATE payments SET status = 'FAILED' WHERE id = ? AND status = 'PENDING'",
@@ -182,73 +198,78 @@ export class PaymentsService {
     return { txRef, status: 'SUCCESS' };
   }
 
-  /** Idempotent fulfillment: mark paid → activate tenant + subscription + invoice. */
+  /**
+   * Idempotent, ATOMIC fulfilment: payment PENDING→SUCCESS, subscription, tenant
+   * verification and invoice commit together or not at all (a crash midway used
+   * to leave a paid payment with no plan, and the idempotency guard then made it
+   * unrecoverable). Only a PENDING payment is fulfilled; a suspended/archived
+   * workspace is refused and the whole transaction rolls back.
+   */
   private async fulfill(payment: any, actorUserId?: number): Promise<void> {
-    const res = (await this.db.query(
-      "UPDATE payments SET status = 'SUCCESS', verified_at = NOW(6) WHERE id = ? AND status <> 'SUCCESS'",
-      [payment.id],
-    )) as any;
-    if (!res?.affectedRows) return; // already fulfilled — idempotent
-
     const tenantId = Number(payment.tenant_id);
     const planId = payment.plan_id ? Number(payment.plan_id) : null;
     const cycle = payment.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
     const now = new Date();
     const periodEnd = this.addMonths(now, cycle === 'ANNUAL' ? 12 : 1);
 
-    if (planId) {
-      await this.db.query(
-        `INSERT INTO subscriptions (tenant_id, plan_id, status, billing_cycle, current_period_start, current_period_end)
-         VALUES (?, ?, 'ACTIVE', ?, ?, ?)
-         ON DUPLICATE KEY UPDATE plan_id = VALUES(plan_id), status = 'ACTIVE', billing_cycle = VALUES(billing_cycle),
-           current_period_start = VALUES(current_period_start), current_period_end = VALUES(current_period_end),
-           grace_until = NULL, canceled_at = NULL`,
-        [tenantId, planId, cycle, now, periodEnd],
+    const number = await runInTransaction(this.db, async (conn) => {
+      const tx = bindToConnection(conn);
+      const res = (await tx.query(
+        "UPDATE payments SET status = 'SUCCESS', verified_at = NOW(6) WHERE id = ? AND status = 'PENDING'",
+        [payment.id],
+      )) as any;
+      if (!res?.affectedRows) return null; // already fulfilled (or not pending) — idempotent
+
+      // Locked read: a concurrent platform suspension can't slip past the check.
+      await assertTenantCanSelfServe(tx, tenantId, true);
+
+      if (planId) {
+        await tx.query(
+          `INSERT INTO subscriptions (tenant_id, plan_id, status, billing_cycle, current_period_start, current_period_end)
+           VALUES (?, ?, 'ACTIVE', ?, ?, ?)
+           ON DUPLICATE KEY UPDATE plan_id = VALUES(plan_id), status = 'ACTIVE', billing_cycle = VALUES(billing_cycle),
+             current_period_start = VALUES(current_period_start), current_period_end = VALUES(current_period_end),
+             grace_until = NULL, canceled_at = NULL`,
+          [tenantId, planId, cycle, now, periodEnd],
+        );
+      }
+
+      // Verify (PENDING → ACTIVE only; never lifts a platform suspension).
+      await tx.query(selfServiceActivationSql('PAYMENT'), [tenantId]);
+
+      const planRows = planId
+        ? ((await tx.query('SELECT code FROM plans WHERE id = ? LIMIT 1', [planId])) as any[])
+        : [];
+      const invoiceNo = `INV-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}-${crypto
+        .randomBytes(4)
+        .toString('hex')
+        .toUpperCase()}`;
+      await tx.query(
+        `INSERT INTO invoices (tenant_id, payment_id, number, plan_code, amount, currency, billing_cycle, status, period_start, period_end, paid_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, NOW(6))`,
+        [
+          tenantId,
+          payment.id,
+          invoiceNo,
+          planRows[0]?.code ?? null,
+          Number(payment.amount),
+          payment.currency,
+          cycle,
+          now,
+          periodEnd,
+        ],
       );
-    }
-
-    // Activate the tenant and record PAYMENT as the verification method.
-    await this.db.query(
-      `UPDATE tenants
-         SET status = CASE WHEN status IN ('PENDING','SUSPENDED') THEN 'ACTIVE' ELSE status END,
-             verification_status = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
-               THEN 'VERIFIED' ELSE verification_status END,
-             verification_method = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
-               THEN 'PAYMENT' ELSE verification_method END,
-             verified_at = CASE WHEN verification_status IN ('UNVERIFIED','PENDING') THEN NOW(6) ELSE verified_at END
-       WHERE id = ?`,
-      [tenantId],
-    );
-
-    const planRows = planId
-      ? ((await this.db.query('SELECT code FROM plans WHERE id = ? LIMIT 1', [planId])) as any[])
-      : [];
-    const number = `INV-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}-${crypto
-      .randomBytes(4)
-      .toString('hex')
-      .toUpperCase()}`;
-    await this.db.query(
-      `INSERT INTO invoices (tenant_id, payment_id, number, plan_code, amount, currency, billing_cycle, status, period_start, period_end, paid_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, NOW(6))`,
-      [
-        tenantId,
-        payment.id,
-        number,
-        planRows[0]?.code ?? null,
-        Number(payment.amount),
-        payment.currency,
-        cycle,
-        now,
-        periodEnd,
-      ],
-    );
+      return invoiceNo;
+    });
+    if (!number) return;
 
     this.audit.record({
+      tenantId,
       actorType: actorUserId ? 'USER' : 'SYSTEM',
       actorId: actorUserId ? String(actorUserId) : 'system',
       action: 'PAYMENT_SUCCEEDED',
       module: 'Billing',
-      description: `Payment ${payment.tx_ref} succeeded; tenant activated, invoice ${number} issued.`,
+      description: `Payment ${payment.tx_ref} succeeded; plan applied, invoice ${number} issued.`,
       resourceType: 'payment',
       resourceId: payment.tx_ref,
       status: 'SUCCESS',

@@ -23,6 +23,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { StatTile } from '@/components/stat-tile';
 import { copyText } from '@/lib/clipboard';
+import { restrictionFromError } from '@/components/feature-gate';
+import { useEntitlements } from '@/lib/entitlements';
 import {
   Table,
   TableBody,
@@ -65,7 +67,11 @@ export default function LiveStreamPage() {
   const [isSimulateOpen, setIsSimulateOpen] = useState(false);
   const [simEmployeeId, setSimEmployeeId] = useState('EMP-1001');
   const [simVendorUserId, setSimVendorUserId] = useState('1001');
-  const [simDeviceCode, setSimDeviceCode] = useState('DEV-HQ-HIK01');
+  const [simDeviceCode, setSimDeviceCode] = useState('');
+  // The workspace's own terminals (the API scopes /devices to the workspace).
+  const [simDevices, setSimDevices] = useState<
+    Array<{ device_code: string; name: string; vendor: string }>
+  >([]);
   const [simPunchType, setSimPunchType] = useState<'IN' | 'OUT' | 'BREAK_OUT' | 'BREAK_IN'>('IN');
   const [simVerification, setSimVerification] = useState<'FACE' | 'FINGERPRINT' | 'CARD' | 'PIN'>(
     'FACE',
@@ -116,6 +122,35 @@ export default function LiveStreamPage() {
     };
   }, [selectedPunch]);
 
+  const { refresh: refreshEntitlements } = useEntitlements();
+
+  // Load the terminal list when the Simulate dialog opens.
+  useEffect(() => {
+    if (!isSimulateOpen) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch('/api/devices', { cache: 'no-store' });
+        if (!res.ok) return;
+        const rows = (await res.json()) as Array<{
+          device_code: string;
+          name: string;
+          vendor: string;
+        }>;
+        if (cancelled || !Array.isArray(rows)) return;
+        setSimDevices(rows);
+        setSimDeviceCode((cur) =>
+          cur && rows.some((d) => d.device_code === cur) ? cur : (rows[0]?.device_code ?? ''),
+        );
+      } catch {
+        /* keep the list empty; the server still validates */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSimulateOpen]);
+
   const handleSimulateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSimLoading(true);
@@ -130,18 +165,26 @@ export default function LiveStreamPage() {
           punchType: simPunchType,
           verificationType: simVerification,
           cardNo: simCardNo,
-          source: 'REALTIME',
         }),
       });
 
       if (res.ok) {
         setIsSimulateOpen(false);
         fetchLivePunches();
-        setSyncFeedback('✔ Injected simulated punch event into Kafka stream');
+        setSyncFeedback('✔ Simulated punch recorded (source: SIMULATED)');
         setTimeout(() => setSyncFeedback(null), 6000);
+      } else {
+        // Show the server's reason (e.g. an expired subscription) instead of
+        // failing silently; refresh plan state on a plan 403.
+        const body = await res.json().catch(() => ({}));
+        if (restrictionFromError(body)) void refreshEntitlements();
+        setIsSimulateOpen(false);
+        setSyncFeedback(`✖ ${body?.error?.message || body?.message || 'Simulation failed.'}`);
+        setTimeout(() => setSyncFeedback(null), 8000);
       }
     } catch {
-      // transient simulation error
+      setSyncFeedback('✖ Network error while simulating a punch.');
+      setTimeout(() => setSyncFeedback(null), 8000);
     } finally {
       setSimLoading(false);
     }
@@ -570,9 +613,14 @@ export default function LiveStreamPage() {
                     onChange={(e) => setSimDeviceCode(e.target.value)}
                     className="w-full h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground"
                   >
-                    <option value="DEV-HQ-HIK01">DEV-HQ-HIK01 (Hikvision ISAPI)</option>
-                    <option value="DEV-HQ-ZK01">DEV-HQ-ZK01 (ZKTeco ADMS)</option>
-                    <option value="DEV-SUP-01">DEV-SUP-01 (Suprema BioStar 2)</option>
+                    {simDevices.length === 0 && (
+                      <option value="">No terminals in this workspace</option>
+                    )}
+                    {simDevices.map((d) => (
+                      <option key={d.device_code} value={d.device_code}>
+                        {d.device_code} — {d.name} ({d.vendor})
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -652,7 +700,12 @@ export default function LiveStreamPage() {
                 >
                   Cancel
                 </Button>
-                <Button type="submit" size="sm" disabled={simLoading} className="font-semibold">
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={simLoading || simDevices.length === 0}
+                  className="font-semibold"
+                >
                   {simLoading ? 'Injecting...' : 'Inject Real-Time Punch'}
                 </Button>
               </div>

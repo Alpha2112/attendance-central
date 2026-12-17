@@ -34,7 +34,11 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Can } from '@/components/can';
 import { IntegrationEditDrawer } from '@/components/integration-edit-drawer';
+import { FeatureLock, restrictionFromError, useFeatureAccess } from '@/components/feature-gate';
+import { WebhookDeliveryBanner } from '@/components/webhook-delivery-banner';
+import { useEntitlements } from '@/lib/entitlements';
 import { copyText } from '@/lib/clipboard';
+import { useAuth } from '@/lib/auth';
 
 const TABS = ['Overview', 'Configuration', 'Security', 'Delivery history'] as const;
 type Tab = (typeof TABS)[number];
@@ -43,13 +47,13 @@ const SETUP_TONE: Record<string, string> = {
   ACTIVE: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
   CONFIGURED: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30',
   VERIFYING: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
-  FAILED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+  FAILED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
   DISABLED: 'bg-muted text-muted-foreground border-border',
   REVOKED: 'bg-muted text-muted-foreground border-border',
 };
 const DELIVERY_TONE: Record<string, string> = {
   DELIVERED: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
-  FAILED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+  FAILED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
   RETRYING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
   PENDING: 'bg-muted text-muted-foreground border-border',
 };
@@ -92,6 +96,11 @@ function deviceCsvFrom(filterRules: any): string {
 
 export default function IntegrationDetailsPage() {
   const id = Number(useParams().id);
+  // Plan gate: configuring, re-enabling, rotating and testing need `webhooks` on an
+  // unexpired plan; disable / revoke stay available (access-removal).
+  const webhooks = useFeatureAccess('webhooks');
+  const recoveryAccess = useFeatureAccess('punch_log_recovery');
+  const { refresh: refreshEntitlements } = useEntitlements();
   const [detail, setDetail] = useState<any>(null);
   const [deliveries, setDeliveries] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -125,12 +134,15 @@ export default function IntegrationDetailsPage() {
     [],
   );
   const [tenants, setTenants] = useState<Array<{ id: number; code: string; name: string }>>([]);
+  const { user } = useAuth();
+  // The tenant registry is platform-only (`tenants.view`); tenants skip the call.
+  const canListTenants = !!user?.permissions?.includes('tenants.view');
 
   const loadRegistry = useCallback(async () => {
     try {
       const [oRes, tRes] = await Promise.all([
         fetch('/api/organizations', { cache: 'no-store' }),
-        fetch('/api/tenants', { cache: 'no-store' }),
+        canListTenants ? fetch('/api/tenants', { cache: 'no-store' }) : Promise.resolve(null),
       ]);
       if (oRes.ok) {
         const list = (await oRes.json()) as any[];
@@ -143,14 +155,14 @@ export default function IntegrationDetailsPage() {
             })),
           );
       }
-      if (tRes.ok) {
+      if (tRes?.ok) {
         const list = (await tRes.json()) as any[];
         if (Array.isArray(list)) setTenants(list);
       }
     } catch {
       /* keep previous */
     }
-  }, []);
+  }, [canListTenants]);
 
   const notify = (text: string, type: 'success' | 'error' = 'success') => {
     setToast({ text, type });
@@ -216,6 +228,7 @@ export default function IntegrationDetailsPage() {
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
+        if (restrictionFromError(d)) void refreshEntitlements();
         throw new Error(d?.error?.message || d?.message || 'Resend failed.');
       }
       notify('Resend queued.');
@@ -265,7 +278,21 @@ export default function IntegrationDetailsPage() {
     setTestResult(null);
     try {
       const res = await fetch(`/api/integrations/${id}/test`, { method: 'POST' });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        // A plan restriction / permission error is not a delivery result.
+        const restriction = restrictionFromError(d);
+        if (restriction) void refreshEntitlements();
+        setTestResult({
+          success: false,
+          error:
+            restriction?.message ||
+            d?.error?.message ||
+            d?.message ||
+            `Test failed (HTTP ${res.status})`,
+        });
+        return;
+      }
       setTestResult(d);
       void loadDeliveries(deliveryStatus);
     } catch (e) {
@@ -289,12 +316,16 @@ export default function IntegrationDetailsPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ endpointUrl: url }),
       });
-      if (!res.ok) throw new Error('save failed');
-      notify('Endpoint updated.');
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (restrictionFromError(d)) void refreshEntitlements();
+        throw new Error(d?.error?.message || d?.message || 'Failed to update endpoint.');
+      }
+      notify('Endpoint updated. Run "Test connection" to verify the receiver accepts it.');
       setEndpointEdit(null);
       await loadDetail();
-    } catch {
-      notify('Failed to update endpoint.', 'error');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed to update endpoint.', 'error');
     } finally {
       setSavingEndpoint(false);
     }
@@ -357,7 +388,7 @@ export default function IntegrationDetailsPage() {
           className={`fixed right-5 top-5 z-[60] flex items-center gap-2 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg ${
             toast.type === 'success'
               ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-200'
-              : 'border-rose-500/40 bg-rose-950/90 text-rose-200'
+              : 'border-danger-500/40 bg-danger-950/90 text-danger-200'
           }`}
         >
           {toast.type === 'success' ? (
@@ -394,11 +425,26 @@ export default function IntegrationDetailsPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {!isActive && (
-            <Link href={`/integrations/setup?id=${detail.id}`}>
-              <Button size="sm" variant="outline" className="font-semibold">
-                <Sparkles className="mr-1.5 h-3.5 w-3.5" /> Continue setup
-              </Button>
-            </Link>
+            <Can perm="integrations.edit">
+              {webhooks.restricted ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="font-semibold"
+                  disabled
+                  title={webhooks.reason}
+                >
+                  <Sparkles className="mr-1.5 h-3.5 w-3.5" /> Continue setup
+                  <FeatureLock feature="webhooks" className="ml-1.5" />
+                </Button>
+              ) : (
+                <Link href={`/integrations/setup?id=${detail.id}`}>
+                  <Button size="sm" variant="outline" className="font-semibold">
+                    <Sparkles className="mr-1.5 h-3.5 w-3.5" /> Continue setup
+                  </Button>
+                </Link>
+              )}
+            </Can>
           )}
           <Button size="sm" variant="outline" onClick={() => void loadDeliveries(deliveryStatus)}>
             <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Refresh
@@ -408,24 +454,37 @@ export default function IntegrationDetailsPage() {
               size="sm"
               variant="outline"
               onClick={() => setEditOpen(true)}
+              disabled={webhooks.restricted}
+              title={webhooks.restricted ? webhooks.reason : undefined}
               className="font-semibold"
             >
               <Pencil className="mr-1.5 h-3.5 w-3.5" /> Edit
             </Button>
           </Can>
-          <Button size="sm" onClick={runTest} disabled={testing} className="font-semibold">
-            <Zap className={`mr-1.5 h-3.5 w-3.5 ${testing ? 'animate-pulse' : ''}`} />
-            {testing ? 'Testing…' : 'Test connection'}
-          </Button>
+          <Can perm="integrations.test">
+            <Button
+              size="sm"
+              onClick={runTest}
+              disabled={testing || webhooks.restricted}
+              title={webhooks.restricted ? webhooks.reason : undefined}
+              className="font-semibold"
+            >
+              <Zap className={`mr-1.5 h-3.5 w-3.5 ${testing ? 'animate-pulse' : ''}`} />
+              {testing ? 'Testing…' : 'Test connection'}
+              <FeatureLock feature="webhooks" className="ml-1.5" />
+            </Button>
+          </Can>
         </div>
       </div>
+
+      <WebhookDeliveryBanner />
 
       {testResult && (
         <div
           className={`flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs ${
             testResult.success
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-              : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+              : 'border-danger-500/30 bg-danger-500/10 text-danger-600 dark:text-danger-400'
           }`}
         >
           {testResult.success ? (
@@ -456,6 +515,8 @@ export default function IntegrationDetailsPage() {
             <Button
               size="sm"
               variant="outline"
+              disabled={webhooks.restricted}
+              title={webhooks.restricted ? webhooks.reason : undefined}
               onClick={() =>
                 setPendingAction({
                   title: 'Re-enable integration',
@@ -466,6 +527,7 @@ export default function IntegrationDetailsPage() {
               }
             >
               <PlayCircle className="mr-1 h-3.5 w-3.5" /> Re-enable
+              <FeatureLock feature="webhooks" className="ml-1" />
             </Button>
           ) : setupStatus !== 'REVOKED' ? (
             <Button
@@ -486,6 +548,8 @@ export default function IntegrationDetailsPage() {
           <Button
             size="sm"
             variant="outline"
+            disabled={webhooks.restricted}
+            title={webhooks.restricted ? webhooks.reason : undefined}
             onClick={() =>
               setPendingAction({
                 title: 'Rotate signing key',
@@ -497,12 +561,13 @@ export default function IntegrationDetailsPage() {
             }
           >
             <RotateCcw className="mr-1 h-3.5 w-3.5" /> Rotate key
+            <FeatureLock feature="webhooks" className="ml-1" />
           </Button>
           {setupStatus !== 'REVOKED' && (
             <Button
               size="sm"
               variant="outline"
-              className="border-rose-500/30 text-rose-600 hover:bg-rose-500/10"
+              className="border-danger-500/30 text-danger-600 hover:bg-danger-500/10"
               onClick={() =>
                 setPendingAction({
                   title: 'Revoke integration',
@@ -578,13 +643,17 @@ export default function IntegrationDetailsPage() {
                 <code className="break-all font-mono text-xs text-foreground">
                   {detail.endpointUrl || '(not set)'}
                 </code>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setEndpointEdit(detail.endpointUrl || '')}
-                >
-                  <Pencil className="mr-1 h-3 w-3" /> Edit
-                </Button>
+                <Can perm="integrations.edit">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={webhooks.restricted}
+                    title={webhooks.restricted ? webhooks.reason : undefined}
+                    onClick={() => setEndpointEdit(detail.endpointUrl || '')}
+                  >
+                    <Pencil className="mr-1 h-3 w-3" /> Edit
+                  </Button>
+                </Can>
               </div>
             ) : (
               <div className="flex items-center gap-2">
@@ -808,7 +877,9 @@ export default function IntegrationDetailsPage() {
               </Button>
               <Button
                 size="sm"
-                className={pendingAction.danger ? 'bg-rose-600 text-white hover:bg-rose-700' : ''}
+                className={
+                  pendingAction.danger ? 'bg-danger-600 text-white hover:bg-danger-700' : ''
+                }
                 onClick={() => void runPending()}
                 disabled={acting}
               >
@@ -911,7 +982,16 @@ export default function IntegrationDetailsPage() {
                 Close
               </Button>
               <Can perm="deliveries.recover">
-                <Button size="sm" onClick={() => void resend(eventId2)} disabled={resending}>
+                <Button
+                  size="sm"
+                  onClick={() => void resend(eventId2)}
+                  disabled={resending || recoveryAccess.restricted || webhooks.restricted}
+                  title={
+                    recoveryAccess.restricted || webhooks.restricted
+                      ? recoveryAccess.reason || webhooks.reason
+                      : undefined
+                  }
+                >
                   {resending ? (
                     <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
                   ) : (

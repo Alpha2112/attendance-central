@@ -47,7 +47,12 @@ export class CreateIntegrationDto {
   @ApiPropertyOptional({ example: 10000 })
   timeoutMs?: number;
 
-  @ApiPropertyOptional({ example: 'ACTIVE', enum: ['ACTIVE', 'PAUSED', 'DISABLED'] })
+  @ApiPropertyOptional({
+    example: 'PENDING',
+    enum: ['PENDING', 'PAUSED', 'DISABLED'],
+    description:
+      'Defaults to PENDING. New integrations never start ACTIVE: run a test delivery, then activate via POST /integrations/:id/setup {to:"ACTIVE"}.',
+  })
   status?: string;
 
   @ApiPropertyOptional({

@@ -23,6 +23,10 @@ import {
   generateEventFingerprint,
   normalizePunchType,
   normalizeVerificationType,
+  parseTerminalWallTime,
+  wallTimeInZone,
+  isoInZone,
+  formatWallTime,
   PunchType,
   type RawAttendanceEvent,
   type DeviceModel,
@@ -41,6 +45,7 @@ import {
   type SyncCandidate,
   type SyncRowIssue,
 } from './dto/manual-sync.dto.js';
+import { openDeviceMetadata } from '../devices/device-credentials.js';
 
 /** Org code embedded in fingerprints — MUST match the automatic sync path so a
  *  manual pull dedups against automatically-synced rows. */
@@ -93,7 +98,8 @@ export class ManualSyncService {
     const { fromDate, toDate } = this.validateRange(from, to);
     const device = await this.resolveDevice(deviceIdOrCode);
     // Tenant isolation: you may only sync a terminal in your own workspace.
-    if (tenant) assertTenantOwnership(tenant, device.tenant_id, 'Device not found in your workspace');
+    if (tenant)
+      assertTenantOwnership(tenant, device.tenant_id, 'Device not found in your workspace');
     const vendor = (device.vendor || '').toUpperCase();
 
     const jobId = await this.syncRepo.createJob({
@@ -265,8 +271,9 @@ export class ManualSyncService {
         deviceCode: d?.device_code ?? `DEV-${j.device_id}`,
         deviceName: d?.name ?? null,
         vendor: d?.vendor ?? null,
-        dateFrom: j.date_from,
-        dateTo: j.date_to,
+        // DATE columns arrive as UTC-midnight Dates (UTC pool) → plain YYYY-MM-DD.
+        dateFrom: toDateOnly(j.date_from),
+        dateTo: toDateOnly(j.date_to),
         status: j.status,
         requestedBy: j.requested_by,
         requestedAt: j.requested_at,
@@ -326,6 +333,7 @@ export class ManualSyncService {
         adapter = new ZKTecoDeviceAdapter(this.logger);
         break;
       case 'ANVIZ':
+        // Reads the whole log read-only; collection marks are not touched.
         adapter = new AnvizDeviceAdapter(this.logger);
         break;
       default:
@@ -348,7 +356,8 @@ export class ManualSyncService {
       host: device.host || undefined,
       port: device.port || undefined,
       timezone: device.timezone || 'UTC',
-      metadata: (device.metadata as Record<string, unknown>) || {},
+      // Decrypted in memory only (stored encrypted, see device-credentials.ts).
+      metadata: openDeviceMetadata(device.metadata as Record<string, unknown> | null),
       createdAt: new Date(device.created_at ?? Date.now()).toISOString(),
       updatedAt: new Date(device.updated_at ?? Date.now()).toISOString(),
     };
@@ -478,7 +487,8 @@ export class ManualSyncService {
       mapped,
       deviceRecordId: ev.vendorEventId || '',
       punchTimeUtc,
-      punchTimeLocal: validTime ? deviceTime.toLocaleString('en-US') : '',
+      punchTimeLocal: validTime ? formatWallTime(terminalWall(ev, deviceTime, device).wall) : '',
+      punchTimeTerminal: validTime ? terminalWall(ev, deviceTime, device).iso : '',
       eventDate,
       punchType,
       verificationType,
@@ -591,6 +601,16 @@ export class ManualSyncService {
     const vendorUserId = row.vendorUserId;
     const eventDate = deviceTime.toISOString().slice(0, 10)!;
     const punchTimeUtc = deviceTime.toISOString();
+    // The terminal reading the client echoes back is trusted only when it denotes
+    // the SAME instant as punchTimeUtc; otherwise fall back to the device's zone.
+    const echoed = parseTerminalWallTime(row.punchTimeTerminal);
+    const terminal =
+      echoed && Math.abs(new Date(echoed.iso).getTime() - deviceTime.getTime()) < 1000
+        ? echoed
+        : {
+            wall: wallTimeInZone(deviceTime, device.timezone),
+            iso: isoInZone(deviceTime, device.timezone),
+          };
 
     const mapping = await this.mappingRepo.findMapping(device.id, vendorUserId);
     const externalEmployeeId = mapping
@@ -641,7 +661,7 @@ export class ManualSyncService {
         device.vendor,
         row.deviceRecordId || randomUUID(),
         vendorUserId,
-        deviceTime,
+        terminal.wall,
         JSON.stringify({ manualSync: true, userName: row.userName, cardNo: row.cardNo }),
         fingerprint,
       ],
@@ -656,7 +676,7 @@ export class ManualSyncService {
       employeeId: externalEmployeeId,
       deviceId: device.device_code,
       vendor: device.vendor,
-      punchTime: punchTimeUtc,
+      punchTime: terminal.iso,
       punchTimeUtc,
       receivedAt: new Date().toISOString(),
       punchType,
@@ -678,7 +698,7 @@ export class ManualSyncService {
           deviceId: device.id,
           vendor: device.vendor,
           rawLogId,
-          punchTime: deviceTime,
+          punchTime: terminal.wall,
           punchTimeUtc: deviceTime,
           receivedAt: new Date(),
           punchType,
@@ -716,4 +736,30 @@ export class ManualSyncService {
         : 'Duplicate fingerprint — already synced',
     };
   }
+}
+
+/**
+ * The terminal's clock reading for a fetched event: Hikvision keeps the original
+ * `time` (with the terminal's offset) in rawPayload; otherwise the device's
+ * configured timezone is applied to the instant.
+ */
+function terminalWall(
+  ev: RawAttendanceEvent,
+  deviceTime: Date,
+  device: DeviceEntity,
+): { wall: string; iso: string } {
+  const raw = (ev.rawPayload ?? {}) as Record<string, unknown>;
+  const fromTerminal = parseTerminalWallTime(raw['time']);
+  if (fromTerminal) return fromTerminal;
+  return {
+    wall: wallTimeInZone(deviceTime, device.timezone),
+    iso: isoInZone(deviceTime, device.timezone),
+  };
+}
+
+/** A DATE column value as `YYYY-MM-DD` (null stays null). */
+function toDateOnly(v: unknown): string | null {
+  if (v == null || v === '') return null;
+  const d = v instanceof Date ? v : new Date(String(v));
+  return Number.isNaN(d.getTime()) ? String(v) : d.toISOString().slice(0, 10);
 }

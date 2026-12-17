@@ -5,6 +5,7 @@ import { Settings as SettingsIcon, RefreshCw, Save, CheckCircle2, AlertCircle } 
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PlatformMfaCard } from '@/components/platform-mfa-card';
 
 interface SettingItem {
   key: string;
@@ -177,7 +178,7 @@ export default function PlatformSettingsPage() {
           className={`fixed bottom-4 right-4 z-50 flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm shadow-lg ${
             toast.type === 'success'
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              : 'border-danger-500/30 bg-danger-500/10 text-danger-700 dark:text-danger-300'
           }`}
         >
           {toast.type === 'success' ? (
@@ -188,6 +189,7 @@ export default function PlatformSettingsPage() {
           {toast.text}
         </div>
       )}
+      <PlatformMfaCard />
     </div>
   );
 }

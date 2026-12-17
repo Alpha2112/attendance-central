@@ -12,6 +12,8 @@ import {
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { ActivationCodesService, type GenerateCodeDto } from './activation-codes.service.js';
 import { RequirePermissions, CurrentUser } from '../auth/decorators.js';
+import { GenerateCodeSchema, RedeemCodeSchema } from './dto/activation-codes.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { type AuthUser } from '../auth/auth.types.js';
 
 @ApiTags('Activation Codes')
@@ -24,18 +26,26 @@ export class ActivationCodesController {
   @RequirePermissions('tenants.provision')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Generate a per-tenant activation code (emails the tenant admin)' })
-  public generate(@Body() dto: GenerateCodeDto, @CurrentUser() user: AuthUser) {
+  public generate(
+    @Body(zodBody(GenerateCodeSchema)) dto: GenerateCodeDto,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.service.generate(user, dto);
   }
 
   @Post('redeem')
+  @RequirePermissions('billing.manage')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Redeem an activation code for the caller's tenant" })
-  public redeem(@Body() dto: { code?: string }, @CurrentUser() user: AuthUser) {
+  public redeem(
+    @Body(zodBody(RedeemCodeSchema)) dto: { code?: string },
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.service.redeem(user, dto?.code ?? '');
   }
 
   @Get('me')
+  @RequirePermissions('billing.view')
   @ApiOperation({ summary: "The caller tenant's own activation history (masked reference)" })
   public mine(@CurrentUser() user: AuthUser) {
     return this.service.listMine(user);

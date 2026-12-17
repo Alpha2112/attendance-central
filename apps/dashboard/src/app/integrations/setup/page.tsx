@@ -22,6 +22,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { DeviceMultiSelect } from '@/components/device-multi-select';
 import { copyText } from '@/lib/clipboard';
+import { useAuth } from '@/lib/auth';
+import { FeatureGate, restrictionFromError } from '@/components/feature-gate';
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -87,7 +89,45 @@ function CopyBtn({ value, label = 'Copy' }: { value: string; label?: string }) {
 
 /* -------------------------------------------------------------------- page */
 
-export default function IntegrationSetupWizard() {
+/**
+ * The whole guided setup configures live delivery, so it needs the `webhooks`
+ * plan feature on an unexpired subscription (the API enforces the same). Tenants
+ * without it see the upgrade/renew notice; platform admins see an audited-override
+ * banner above the wizard.
+ */
+export default function IntegrationSetupPage() {
+  // The route only needs `integrations.view`; the wizard itself creates
+  // (`integrations.create`) or continues an existing receiver (`integrations.edit`).
+  const { can } = useAuth();
+  const [isContinue, setIsContinue] = useState<boolean | null>(null);
+  useEffect(() => {
+    setIsContinue(new URLSearchParams(window.location.search).has('id'));
+  }, []);
+  if (isContinue === null) return null;
+  const needed = isContinue ? 'integrations.edit' : 'integrations.create';
+  if (!can(needed)) {
+    return (
+      <div className="mx-auto mt-16 max-w-md space-y-3 rounded-xl border border-border bg-card p-6 text-center">
+        <h2 className="text-sm font-semibold text-foreground">You can’t run this setup</h2>
+        <p className="text-xs text-muted-foreground">
+          {isContinue ? 'Continuing an integration setup' : 'Registering an integration'} needs the{' '}
+          <strong>{isContinue ? 'Edit Integration' : 'Create Integration'}</strong> permission — ask
+          a workspace admin.
+        </p>
+        <Link href="/integrations" className="inline-block text-xs underline">
+          Back to integrations
+        </Link>
+      </div>
+    );
+  }
+  return (
+    <FeatureGate feature="webhooks">
+      <IntegrationSetupWizard />
+    </FeatureGate>
+  );
+}
+
+function IntegrationSetupWizard() {
   const [id, setId] = useState<number | null>(null);
   const [detail, setDetail] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -274,7 +314,17 @@ export default function IntegrationSetupWizard() {
     try {
       await advance('VERIFYING');
       const res = await fetch(`/api/integrations/${id}/test`, { method: 'POST' });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        // Plan restriction / permission error — not a delivery result (and its
+        // `error` is an object, never render it raw).
+        throw new Error(
+          restrictionFromError(d)?.message ||
+            d?.error?.message ||
+            d?.message ||
+            `Verification failed (HTTP ${res.status}).`,
+        );
+      }
       const ok = Boolean(d.success) && d.httpStatus >= 200 && d.httpStatus < 300;
       setVerifyResult({
         success: ok,
@@ -344,7 +394,9 @@ export default function IntegrationSetupWizard() {
         {/* Stepper rail */}
         <ol className="space-y-1">
           {STEPS.map((s, i) => {
-            const state = i < step ? 'done' : i === step ? 'current' : 'upcoming';
+            // Once live (ACTIVE) every step — including Activate itself — is complete.
+            const live = String(detail?.setupStatus ?? '').toUpperCase() === 'ACTIVE';
+            const state = live || i < step ? 'done' : i === step ? 'current' : 'upcoming';
             return (
               <li
                 key={s.key}
@@ -381,7 +433,7 @@ export default function IntegrationSetupWizard() {
         {/* Panel */}
         <div className="rounded-xl border border-border bg-card p-5 shadow-xs">
           {error && (
-            <div className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+            <div className="mb-4 flex items-start gap-2 rounded-lg border border-danger-500/30 bg-danger-500/10 px-3 py-2 text-xs text-danger-600 dark:text-danger-400">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {error}
             </div>
           )}
@@ -649,7 +701,7 @@ export default function IntegrationSetupWizard() {
                   className={`rounded-lg border px-3 py-2.5 text-xs ${
                     verifyResult.success
                       ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                      : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                      : 'border-danger-500/30 bg-danger-500/10 text-danger-600 dark:text-danger-400'
                   }`}
                 >
                   <div className="flex items-center gap-1.5 font-semibold">
@@ -685,7 +737,10 @@ export default function IntegrationSetupWizard() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => advance('AWAITING_ENDPOINT_CONFIGURATION')}
+                  onClick={() => {
+                    setVerifyResult(null); // don't carry a stale failure back to this step
+                    void advance('AWAITING_ENDPOINT_CONFIGURATION');
+                  }}
                   disabled={busy}
                 >
                   Back

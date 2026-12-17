@@ -91,7 +91,17 @@ describe('PaymentsService — me/initiate target the active tenant', () => {
   it('initiate stamps the workspace tenant on the new payment', async () => {
     h.dbQuery.mockImplementation(async (sql: string) => {
       if (/FROM plans WHERE id/i.test(sql))
-        return [{ id: 1, price_monthly: 100, price_annual: 1000, currency: 'ETB', code: 'PRO' }];
+        return [
+          {
+            id: 1,
+            price_monthly: 100,
+            price_annual: 1000,
+            currency: 'ETB',
+            code: 'PRO',
+            is_public: 1,
+            status: 'ACTIVE',
+          },
+        ];
       if (/FROM tenants WHERE id/i.test(sql)) return [{ name: 'Workspace' }];
       if (/INSERT INTO payments/i.test(sql)) return { insertId: 1 };
       return [];
@@ -105,7 +115,17 @@ describe('PaymentsService — me/initiate target the active tenant', () => {
   it('builds the simulated checkout on the caller origin (Issue A: keeps the session)', async () => {
     h.dbQuery.mockImplementation(async (sql: string) => {
       if (/FROM plans WHERE id/i.test(sql))
-        return [{ id: 1, price_monthly: 100, price_annual: 1000, currency: 'ETB', code: 'PRO' }];
+        return [
+          {
+            id: 1,
+            price_monthly: 100,
+            price_annual: 1000,
+            currency: 'ETB',
+            code: 'PRO',
+            is_public: 1,
+            status: 'ACTIVE',
+          },
+        ];
       if (/FROM tenants WHERE id/i.test(sql)) return [{ name: 'Acme' }];
       if (/INSERT INTO payments/i.test(sql)) return { insertId: 1 };
       return [];
@@ -125,7 +145,17 @@ describe('PaymentsService — me/initiate target the active tenant', () => {
   it('falls back to APP_BASE_URL when no origin is forwarded', async () => {
     h.dbQuery.mockImplementation(async (sql: string) => {
       if (/FROM plans WHERE id/i.test(sql))
-        return [{ id: 1, price_monthly: 100, price_annual: 1000, currency: 'ETB', code: 'PRO' }];
+        return [
+          {
+            id: 1,
+            price_monthly: 100,
+            price_annual: 1000,
+            currency: 'ETB',
+            code: 'PRO',
+            is_public: 1,
+            status: 'ACTIVE',
+          },
+        ];
       if (/FROM tenants WHERE id/i.test(sql)) return [{ name: 'Acme' }];
       if (/INSERT INTO payments/i.test(sql)) return { insertId: 1 };
       return [];

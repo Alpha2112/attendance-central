@@ -3,9 +3,15 @@ import {
   Injectable,
   Inject,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { DatabaseClient, UserRepository, hashPassword, runInTransaction } from '@attendance/database';
+import {
+  DatabaseClient,
+  UserRepository,
+  hashPassword,
+  runInTransaction,
+} from '@attendance/database';
 import crypto from 'node:crypto';
 import type { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
@@ -18,12 +24,13 @@ import { type TenantContext } from '../auth/auth.types.js';
 type Cx = { query(sql: string, params?: unknown[]): Promise<any> };
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_TAKEN = 'An account with this email already exists. Try signing in.';
 const GENERIC_OK = {
   ok: true,
   message: 'If that email is registered, a message has been sent. Please check your inbox.',
 };
 
-export interface RegisterDto {
+export interface RegisterDto extends Omit<TenantProfileFields, 'logoUrl'> {
   organizationName?: string;
   adminEmail?: string;
   adminFullName?: string;
@@ -81,34 +88,49 @@ export class RegistrationService {
   // Public self-serve registration
   // ---------------------------------------------------------------------------
 
-  public async register(dto: RegisterDto): Promise<{ ok: true; email: string; message: string }> {
+  public async register(
+    dto: RegisterDto,
+  ): Promise<{ ok: true; email: string; workspace: string; message: string }> {
+    // The platform "Public registration" switch (Platform → Settings) is enforced
+    // here, not only hidden in the UI.
+    if (!(await this.isRegistrationOpen())) {
+      throw new ForbiddenException({
+        message: 'New organization registration is currently closed.',
+        error: 'REGISTRATION_CLOSED',
+      });
+    }
     const orgName = this.requireText(dto.organizationName, 'Organization name');
     const email = this.requireEmail(dto.adminEmail);
     const fullName = this.requireText(dto.adminFullName, 'Your name');
     const password = this.requirePassword(dto.password);
+    const timezone = this.requireTimezone(dto.timezone);
 
     if (await this.users.findByEmail(email)) {
-      throw new BadRequestException('An account with this email already exists. Try signing in.');
+      throw new BadRequestException(EMAIL_TAKEN);
     }
     const passwordHash = await hashPassword(password);
 
-    const { userId } = await runInTransaction(this.db, async (connection) => {
-      const cx = connection as unknown as Cx;
-      const tenantId = await this.createTenant(
-        cx,
-        orgName,
-        email,
-        dto.tenantCode,
-        'PENDING',
-        dto.subdomain,
-      );
-      const orgId = await this.createRootOrg(cx, tenantId, orgName, dto.timezone);
-      const uid = await this.createUser(cx, orgId, email, passwordHash, fullName, {
-        mustChangePassword: false,
-      });
-      await this.assignRole(cx, uid, 'TENANT_ADMIN');
-      return { userId: uid };
-    });
+    const { userId, workspace } = await this.withUniqueGuard(() =>
+      runInTransaction(this.db, async (connection) => {
+        const cx = connection as unknown as Cx;
+        const created = await this.createTenantRow(
+          cx,
+          orgName,
+          email,
+          dto.tenantCode,
+          'PENDING',
+          dto.subdomain,
+        );
+        await this.applyTenantProfile(cx, created.id, { ...dto, logoUrl: undefined });
+        await cx.query('UPDATE tenants SET timezone = ? WHERE id = ?', [timezone, created.id]);
+        const orgId = await this.createRootOrg(cx, created.id, orgName, timezone);
+        const uid = await this.createUser(cx, orgId, email, passwordHash, fullName, {
+          mustChangePassword: false,
+        });
+        await this.assignRole(cx, uid, 'TENANT_ADMIN');
+        return { userId: uid, workspace: created.subdomain };
+      }),
+    );
 
     // Send verification email (outside the tx; failure must not undo the signup).
     const token = await this.tokens.issue(userId, 'EMAIL_VERIFY');
@@ -120,8 +142,20 @@ export class RegistrationService {
     return {
       ok: true,
       email,
+      workspace,
       message: 'Account created. Check your email to verify and activate your workspace.',
     };
+  }
+
+  /** Whether self-serve registration is open (platform setting, default open). */
+  public async isRegistrationOpen(): Promise<boolean> {
+    const rows = (await this.db.query(
+      'SELECT value FROM platform_settings WHERE setting_key = ? LIMIT 1',
+      ['public_registration_enabled'],
+    )) as Array<{ value: unknown }>;
+    if (rows.length === 0) return true; // migration 022 seeds it 'true'
+    const v = rows[0]!.value;
+    return v === true || v === 1 || v === '1' || v === 'true';
   }
 
   // ---------------------------------------------------------------------------
@@ -149,7 +183,14 @@ export class RegistrationService {
 
     const { userId, tenantId } = await runInTransaction(this.db, async (connection) => {
       const cx = connection as unknown as Cx;
-      const tid = await this.createTenant(cx, orgName, email, dto.tenantCode, 'PENDING', dto.subdomain);
+      const tid = await this.createTenant(
+        cx,
+        orgName,
+        email,
+        dto.tenantCode,
+        'PENDING',
+        dto.subdomain,
+      );
       await this.applyTenantProfile(cx, tid, dto);
       const orgId = await this.createRootOrg(cx, tid, orgName, dto.timezone);
       const uid = await this.createUser(cx, orgId, email, placeholder, fullName, {
@@ -269,16 +310,19 @@ export class RegistrationService {
     const tenantId = rows[0]?.tenant_id;
     if (tenantId != null) {
       // Activate the tenant and, unless it was already verified (e.g. DIRECT by a
-      // super admin), record this as EMAIL verification.
+      // super admin), record this as EMAIL verification. MySQL applies SET
+      // assignments left to right (each sees the previous ones), so
+      // verification_status must be assigned LAST — otherwise the method and
+      // timestamp checks already see 'VERIFIED' and are skipped.
       await this.db.query(
         `UPDATE tenants
            SET status = CASE WHEN status = 'PENDING' THEN 'ACTIVE' ELSE status END,
-               verification_status = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
-                 THEN 'VERIFIED' ELSE verification_status END,
                verification_method = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
                  THEN 'EMAIL' ELSE verification_method END,
                verified_at = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
-                 THEN NOW(6) ELSE verified_at END
+                 THEN NOW(6) ELSE verified_at END,
+               verification_status = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
+                 THEN 'VERIFIED' ELSE verification_status END
          WHERE id = ?`,
         [tenantId],
       );
@@ -286,7 +330,11 @@ export class RegistrationService {
   }
 
   /** Writes the optional organisation-profile fields onto a tenant (within a tx). */
-  private async applyTenantProfile(cx: Cx, tenantId: number, p: TenantProfileFields): Promise<void> {
+  private async applyTenantProfile(
+    cx: Cx,
+    tenantId: number,
+    p: TenantProfileFields,
+  ): Promise<void> {
     const map: Array<[string, unknown]> = [
       ['business_type', p.businessType],
       ['industry', p.industry],
@@ -320,13 +368,46 @@ export class RegistrationService {
     status: string,
     desiredSubdomain?: string,
   ): Promise<number> {
+    return (await this.createTenantRow(cx, name, contactEmail, code, status, desiredSubdomain)).id;
+  }
+
+  private async createTenantRow(
+    cx: Cx,
+    name: string,
+    contactEmail: string,
+    code: string | undefined,
+    status: string,
+    desiredSubdomain?: string,
+  ): Promise<{ id: number; subdomain: string }> {
     const tenantCode = await this.uniqueCode(cx, 'tenants', code || this.slug(name), 'TENANT');
     const subdomain = await this.resolveSubdomain(cx, name, desiredSubdomain);
     const [res] = await cx.query(
       'INSERT INTO tenants (code, name, contact_email, status, subdomain) VALUES (?, ?, ?, ?, ?)',
       [tenantCode, name, contactEmail, status, subdomain],
     );
-    return (res as any).insertId as number;
+    return { id: (res as any).insertId as number, subdomain };
+  }
+
+  /**
+   * Two simultaneous sign-ups can both pass the pre-checks; the unique indexes
+   * then reject the loser (and the transaction rolls back). Map that to the same
+   * friendly 400 instead of a 500.
+   */
+  private async withUniqueGuard<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      const e = err as { code?: string; message?: string };
+      if (e?.code === 'ER_DUP_ENTRY') {
+        const msg = String(e.message ?? '');
+        if (msg.includes('uq_users_email')) throw new BadRequestException(EMAIL_TAKEN);
+        if (msg.includes('uq_tenant_subdomain')) {
+          throw new BadRequestException('That workspace address is already taken.');
+        }
+        throw new BadRequestException('This organization could not be registered. Please retry.');
+      }
+      throw err;
+    }
   }
 
   /**
@@ -402,7 +483,11 @@ export class RegistrationService {
   }
 
   private async assignRole(cx: Cx, userId: number, roleCode: string): Promise<void> {
-    const [rows] = await cx.query('SELECT id FROM roles WHERE code = ? LIMIT 1', [roleCode]);
+    // Only the platform-managed system role — never a same-coded tenant role.
+    const [rows] = await cx.query(
+      'SELECT id FROM roles WHERE code = ? AND is_system = 1 AND organization_id IS NULL LIMIT 1',
+      [roleCode],
+    );
     const roleId = (rows as Array<{ id: number }>)[0]?.id;
     if (!roleId) throw new NotFoundException(`Role ${roleCode} is not seeded.`);
     await cx.query('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)', [
@@ -450,6 +535,17 @@ export class RegistrationService {
     const t = (v ?? '').trim().toLowerCase();
     if (!t || !EMAIL_RE.test(t)) throw new BadRequestException('A valid email is required.');
     return t;
+  }
+
+  /** An IANA time zone the runtime knows (default UTC). */
+  private requireTimezone(v: string | undefined): string {
+    const tz = (v ?? '').trim() || 'UTC';
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    } catch {
+      throw new BadRequestException('Choose a valid time zone.');
+    }
+    return tz;
   }
 
   private requirePassword(v: string | undefined): string {

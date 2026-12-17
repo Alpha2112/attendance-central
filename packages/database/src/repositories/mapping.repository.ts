@@ -60,26 +60,28 @@ export class DeviceEmployeeMappingRepository {
     );
   }
 
-  public async findAll(organizationId?: number): Promise<DeviceEmployeeMappingWithDevice[]> {
+  /**
+   * Mappings with their device columns. Both filters are optional and combine:
+   * `organizationId` narrows to one organization, `tenantId` confines the query
+   * to one tenant in SQL (so a tenant-scoped caller never loads the platform's
+   * whole mapping table just to filter it in memory).
+   */
+  public async findAll(
+    organizationId?: number,
+    tenantId?: number,
+  ): Promise<DeviceEmployeeMappingWithDevice[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
     if (organizationId) {
-      return this.client.query<DeviceEmployeeMappingWithDevice[]>(
-        `SELECT 
-          m.*,
-          d.device_code,
-          d.name AS device_name,
-          d.vendor,
-          d.model,
-          d.host,
-          d.port
-        FROM device_employee_mappings m
-        LEFT JOIN devices d ON d.id = m.device_id
-        WHERE m.organization_id = ?
-        ORDER BY m.updated_at DESC, m.id DESC`,
-        [organizationId],
-      );
+      where.push('m.organization_id = ?');
+      params.push(organizationId);
+    }
+    if (tenantId != null) {
+      where.push('m.tenant_id = ?');
+      params.push(tenantId);
     }
     return this.client.query<DeviceEmployeeMappingWithDevice[]>(
-      `SELECT 
+      `SELECT
         m.*,
         d.device_code,
         d.name AS device_name,
@@ -89,7 +91,9 @@ export class DeviceEmployeeMappingRepository {
         d.port
       FROM device_employee_mappings m
       LEFT JOIN devices d ON d.id = m.device_id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY m.updated_at DESC, m.id DESC`,
+      params,
     );
   }
 

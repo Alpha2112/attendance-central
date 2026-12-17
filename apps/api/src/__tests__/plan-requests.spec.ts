@@ -226,6 +226,38 @@ describe('PlanRequestsService — billing-mode validation', () => {
     const out = await svc().create(TENANT as any, { planId: 2 });
     expect(out).toMatchObject({ id: 11, status: 'PENDING' });
   });
+
+  // Real data: a lapsed subscription keeps status ACTIVE; only its dates say it ended.
+  const subRow = (end: Date, grace: Date | null) => ({
+    plan_id: 2,
+    sub_status: 'ACTIVE',
+    current_period_end: end,
+    grace_until: grace,
+    plan_code: 'PRO',
+    price_monthly: 49,
+  });
+  const route = (row: Record<string, unknown>) =>
+    h.dbQuery.mockImplementation(async (sql: string) => {
+      if (/FROM plans WHERE id/i.test(sql)) return [{ id: 2, code: 'PRO', price_monthly: 49 }];
+      if (/FROM subscriptions s/i.test(sql)) return [row];
+      if (/FROM plan_requests WHERE tenant_id/i.test(sql)) return [];
+      if (/INSERT INTO plan_requests/i.test(sql)) return { insertId: 12 };
+      return [];
+    });
+  const day = 864e5;
+
+  it('an ACTIVE row whose period and grace have ended can be renewed (kind RENEWAL)', async () => {
+    route(subRow(new Date(Date.now() - 30 * day), new Date(Date.now() - 20 * day)));
+    const out = await svc().create(TENANT as any, { planId: 2 });
+    expect(out).toMatchObject({ id: 12, status: 'PENDING', kind: 'RENEWAL' });
+  });
+
+  it('still in grace counts as on the plan — no request needed', async () => {
+    route(subRow(new Date(Date.now() - 2 * day), new Date(Date.now() + 5 * day)));
+    await expect(svc().create(TENANT as any, { planId: 2 })).rejects.toThrow(
+      /already on the PRO plan/i,
+    );
+  });
 });
 
 describe('PlanRequestsService — additional-information round-trip', () => {

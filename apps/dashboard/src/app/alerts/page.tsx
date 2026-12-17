@@ -124,7 +124,7 @@ export default function AlertsPage() {
     health?.status === 'error' ? 'negative' : health?.status === 'degraded' ? 'neutral' : 'positive';
 
   const severityCls: Record<string, string> = {
-    CRITICAL: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    CRITICAL: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
     WARNING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
     INFO: 'bg-muted text-muted-foreground border-border',
   };

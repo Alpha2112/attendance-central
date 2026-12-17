@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query, Inject } from '@nestjs/common';
+import { Controller, Get, Param, Query, Inject, NotFoundException } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { AuditService } from './audit.service.js';
 import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
@@ -55,7 +55,10 @@ export class AuditController {
   @Get(':id')
   @RequirePermissions('audit.view')
   @ApiOperation({ summary: 'Single audit log entry' })
-  public getOne(@Param('id') id: string, @CurrentTenant() tenant: TenantContext) {
-    return this.audit.getOne(Number(id), tenant);
+  public async getOne(@Param('id') id: string, @CurrentTenant() tenant: TenantContext) {
+    // Missing and another tenant's entry look the same: 404, like every other detail route.
+    const entry = await this.audit.getOne(Number(id), tenant);
+    if (entry == null) throw new NotFoundException('Audit entry not found.');
+    return entry;
   }
 }

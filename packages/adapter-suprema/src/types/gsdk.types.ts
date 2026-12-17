@@ -161,6 +161,11 @@ export interface GatewayClient {
   subscribeStatus(queueSize: number): StatusChangeStream;
   getTime(deviceId: number): Promise<number>;
   setTime(deviceId: number, gmtUnixSeconds: number): Promise<void>;
+  /**
+   * The terminal's configured UTC offset in seconds (time.GetConfig timeZone),
+   * e.g. 10800 for GMT+3. Optional so custom/test clients keep compiling.
+   */
+  getTimeZoneOffset?(deviceId: number): Promise<number>;
   close(): void;
 }
 

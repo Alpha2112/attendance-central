@@ -23,11 +23,14 @@ export interface DeviceEntity extends RowDataPacket {
   vendor: string;
   model: string | null;
   protocol: string | null;
-  connection_mode: 'PUSH' | 'PULL' | 'HYBRID';
+  connection_mode: 'PUSH' | 'PULL' | 'HYBRID' | 'REALTIME';
   host: string | null;
   port: number | null;
   timezone: string;
   secret_reference: string | null;
+  /** SHA-256 of the terminal's push token (migration 035); the token itself is never stored. */
+  push_token_hash?: string | null;
+  push_token_created_at?: Date | string | null;
   status: string;
   last_seen_at: Date | null;
   last_sync_at: Date | null;
@@ -43,12 +46,12 @@ export interface CreateDeviceDto {
   branchId?: number;
   deviceTypeId?: number;
   deviceCode: string;
-  serialNumber?: string;
+  serialNumber?: string | null;
   name: string;
   vendor: string;
   model?: string;
   protocol?: string;
-  connectionMode?: 'PUSH' | 'PULL' | 'HYBRID';
+  connectionMode?: 'PUSH' | 'PULL' | 'HYBRID' | 'REALTIME';
   host?: string;
   port?: number;
   timezone?: string;

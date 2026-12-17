@@ -13,6 +13,13 @@ import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { IntegrationsService } from './integrations.service.js';
 import { CreateIntegrationDto } from './dto/create-integration.dto.js';
 import { UpdateIntegrationDto } from './dto/update-integration.dto.js';
+import {
+  CreateIntegrationSchema,
+  UpdateIntegrationSchema,
+  AdvanceSetupSchema,
+  TestReachabilitySchema,
+} from './dto/integration.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { UseGuards } from '@nestjs/common';
 import { TestReachabilityDto } from './dto/test-reachability.dto.js';
 import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
@@ -50,7 +57,10 @@ export class IntegrationsController {
   @UseGuards(FeatureGuard)
   @RequireFeature('webhooks')
   @ApiOperation({ summary: 'Register a new webhook subscription' })
-  create(@Body() dto: CreateIntegrationDto, @CurrentTenant() tenant: TenantContext) {
+  create(
+    @Body(zodBody(CreateIntegrationSchema)) dto: CreateIntegrationDto,
+    @CurrentTenant() tenant: TenantContext,
+  ) {
     return this.service.create(dto, tenant);
   }
 
@@ -59,7 +69,7 @@ export class IntegrationsController {
   @ApiOperation({ summary: 'Update a webhook subscription (endpoint, signing, filters, status)' })
   update(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: UpdateIntegrationDto,
+    @Body(zodBody(UpdateIntegrationSchema)) dto: UpdateIntegrationDto,
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.service.update(id, dto, tenant);
@@ -77,7 +87,7 @@ export class IntegrationsController {
   @ApiOperation({ summary: 'Advance the guided-setup lifecycle state (wizard progress)' })
   advanceSetup(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: { to?: string },
+    @Body(zodBody(AdvanceSetupSchema)) dto: { to?: string },
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.service.advanceSetup(id, dto?.to ?? '', tenant);
@@ -97,7 +107,10 @@ export class IntegrationsController {
   @ApiOperation({
     summary: 'Signed test dispatch to a URL before saving (records nothing)',
   })
-  testReachability(@Body() dto: TestReachabilityDto, @CurrentTenant() tenant: TenantContext) {
+  testReachability(
+    @Body(zodBody(TestReachabilitySchema)) dto: TestReachabilityDto,
+    @CurrentTenant() tenant: TenantContext,
+  ) {
     return this.service.testReachability(
       dto.endpointUrl,
       dto.authType,

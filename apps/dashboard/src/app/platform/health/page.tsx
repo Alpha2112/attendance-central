@@ -34,7 +34,7 @@ type Tone = 'good' | 'warn' | 'bad';
 const toneCls: Record<Tone, string> = {
   good: 'text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/10',
   warn: 'text-amber-600 dark:text-amber-400 border-amber-500/30 bg-amber-500/10',
-  bad: 'text-rose-600 dark:text-rose-400 border-rose-500/30 bg-rose-500/10',
+  bad: 'text-danger-600 dark:text-danger-400 border-danger-500/30 bg-danger-500/10',
 };
 function ToneIcon({ tone }: { tone: Tone }) {
   if (tone === 'good') return <CheckCircle2 className="h-4 w-4" />;
@@ -128,7 +128,7 @@ export default function SystemHealthPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">
-            <HeartPulse className="h-5 w-5 text-rose-500" />
+            <HeartPulse className="h-5 w-5 text-danger-500" />
             System Health
           </h1>
           <p className="text-sm text-muted-foreground">
@@ -157,7 +157,7 @@ export default function SystemHealthPage() {
       </div>
 
       {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-600 dark:text-rose-400">
+        <div className="rounded-lg border border-danger-500/30 bg-danger-500/10 px-4 py-3 text-sm text-danger-600 dark:text-danger-400">
           {error}
         </div>
       )}

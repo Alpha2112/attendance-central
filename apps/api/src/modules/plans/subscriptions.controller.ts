@@ -13,6 +13,8 @@ import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { SubscriptionsService, type AssignDto } from './subscriptions.service.js';
 import { RequirePermissions, CurrentUser } from '../auth/decorators.js';
 import { type AuthUser } from '../auth/auth.types.js';
+import { AssignSubscriptionSchema, ExtendSubscriptionSchema } from './dto/plans.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 
 @ApiTags('Subscriptions')
 @ApiBearerAuth()
@@ -43,7 +45,7 @@ export class SubscriptionsController {
   @ApiOperation({ summary: 'Assign or change a tenant plan' })
   public assign(
     @Param('tenantId', ParseIntPipe) tenantId: number,
-    @Body() dto: AssignDto,
+    @Body(zodBody(AssignSubscriptionSchema)) dto: AssignDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.assign(user, tenantId, dto);
@@ -55,7 +57,7 @@ export class SubscriptionsController {
   @ApiOperation({ summary: 'Extend a tenant subscription by N days' })
   public extend(
     @Param('tenantId', ParseIntPipe) tenantId: number,
-    @Body() dto: { days?: number },
+    @Body(zodBody(ExtendSubscriptionSchema)) dto: { days?: number },
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.extend(user, tenantId, dto?.days ?? 30);

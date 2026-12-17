@@ -34,6 +34,8 @@ export function IntegrationEditDrawer({
 }) {
   const { user } = useAuth();
   const isPlatform = user?.scope === 'PLATFORM';
+  // The tenant registry is platform-only (`tenants.view`); tenants skip the call.
+  const canListTenants = !!user?.permissions?.includes('tenants.view');
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -60,7 +62,7 @@ export function IntegrationEditDrawer({
       const [dRes, oRes, tRes, vRes] = await Promise.all([
         fetch(`/api/integrations/${id}`, { cache: 'no-store' }),
         fetch('/api/organizations', { cache: 'no-store' }),
-        fetch('/api/tenants', { cache: 'no-store' }),
+        canListTenants ? fetch('/api/tenants', { cache: 'no-store' }) : Promise.resolve(null),
         fetch('/api/devices', { cache: 'no-store' }),
       ]);
       if (!dRes.ok) throw new Error('Could not load this integration.');
@@ -82,7 +84,7 @@ export function IntegrationEditDrawer({
             })),
           );
       }
-      if (tRes.ok) {
+      if (tRes?.ok) {
         const list = (await tRes.json()) as any[];
         if (Array.isArray(list)) setTenants(list);
       }
@@ -103,7 +105,7 @@ export function IntegrationEditDrawer({
     } finally {
       setLoading(false);
     }
-  }, [id]);
+  }, [id, canListTenants]);
 
   // (Re)load whenever the drawer opens for an integration.
   useEffect(() => {
@@ -205,7 +207,7 @@ export function IntegrationEditDrawer({
         ) : (
           <div className="flex-1 space-y-5 overflow-y-auto p-5">
             {err && (
-              <div className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+              <div className="flex items-start gap-2 rounded-lg border border-danger-500/30 bg-danger-500/10 px-3 py-2 text-xs text-danger-600 dark:text-danger-400">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {err}
               </div>
             )}

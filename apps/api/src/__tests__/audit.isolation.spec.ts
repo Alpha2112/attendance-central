@@ -19,6 +19,8 @@ vi.mock('@attendance/database', () => ({ DatabaseClient: class {} }));
 
 const { AuditService } = await import('../modules/audit/audit.service.js');
 const { AuditInterceptor } = await import('../modules/audit/audit.interceptor.js');
+const { AuditController } = await import('../modules/audit/audit.controller.js');
+const { NotFoundException } = await import('@nestjs/common');
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as any;
 const db = { query: h.dbQuery } as any;
@@ -116,6 +118,18 @@ describe('AuditService — getOne cross-tenant', () => {
   it('an unconfined platform admin reads any entry', async () => {
     h.dbQuery.mockResolvedValue([{ id: 5, tenant_id: 200, action: 'X' }]);
     expect(await makeSvc().getOne(5, PLATFORM)).toMatchObject({ id: 5 });
+  });
+});
+
+describe('GET /audit-logs/:id', () => {
+  it('another tenant’s entry is a 404, the same as a missing one', async () => {
+    const ctl = new AuditController(makeSvc());
+    h.dbQuery.mockResolvedValue([{ id: 5, tenant_id: 200, action: 'X' }]);
+    await expect(ctl.getOne('5', TENANT_A)).rejects.toBeInstanceOf(NotFoundException);
+    h.dbQuery.mockResolvedValue([]);
+    await expect(ctl.getOne('6', TENANT_A)).rejects.toBeInstanceOf(NotFoundException);
+    h.dbQuery.mockResolvedValue([{ id: 5, tenant_id: 100, action: 'X' }]);
+    expect(await ctl.getOne('5', TENANT_A)).toMatchObject({ id: 5 });
   });
 });
 

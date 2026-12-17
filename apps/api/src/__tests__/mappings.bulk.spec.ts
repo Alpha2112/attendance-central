@@ -6,12 +6,22 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  * MappingsService bulk logic.
  */
 
-const h = vi.hoisted(() => ({
-  orgList: vi.fn(),
-  deviceFindAll: vi.fn(),
-  mappingFindAll: vi.fn(),
-  mappingCreateOrUpdate: vi.fn(),
-}));
+const h = vi.hoisted(() => {
+  const orgList = vi.fn();
+  const deviceFindAll = vi.fn();
+  return {
+    orgList,
+    deviceFindAll,
+    orgListByTenant: vi.fn(async (t: number) =>
+      ((await orgList()) as Array<{ tenant_id?: number }>).filter((o) => o.tenant_id === t),
+    ),
+    deviceListByTenant: vi.fn(async (t: number) =>
+      ((await deviceFindAll()) as Array<{ tenant_id?: number }>).filter((d) => d.tenant_id === t),
+    ),
+    mappingFindAll: vi.fn(),
+    mappingCreateOrUpdate: vi.fn(),
+  };
+});
 
 vi.mock('@attendance/database', () => ({
   DatabaseClient: class {},
@@ -21,16 +31,20 @@ vi.mock('@attendance/database', () => ({
   },
   DeviceRepository: class {
     findAll = h.deviceFindAll;
+    // Tenant-scoped loads: the same fixtures, filtered as the SQL would.
+    listByTenant = h.deviceListByTenant;
   },
   OrganizationRepository: class {
     list = h.orgList;
+    listByTenant = h.orgListByTenant;
   },
 }));
 
 const { MappingsService } = await import('../modules/mappings/mappings.service.js');
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
-const makeService = () => new MappingsService({} as never, logger as never);
+const makeService = () =>
+  new MappingsService({} as never, logger as never, { activeViolation: async () => null } as never);
 
 const ORGS = [
   { id: 1, code: 'ORG-TECHIVE', name: 'Techive' },
@@ -138,6 +152,20 @@ describe('MappingsService — bulk validate', () => {
       );
       expect(res.rows[0]?.level).toBe('error');
       expect(res.rows[0]?.issues.some((i) => i.field === 'organizationId')).toBe(true);
+    });
+
+    it('a confined caller loads only its tenant’s rows (scoped in SQL, not the platform)', async () => {
+      await makeService().validateBulk(
+        [{ externalEmployeeId: 'EMP-1', vendorUserId: '1', organizationId: 'ORG-A', deviceId: 57 }],
+        undefined,
+        PLATFORM_IN_WS,
+      );
+      expect(h.orgListByTenant).toHaveBeenCalledWith(11);
+      expect(h.deviceListByTenant).toHaveBeenCalledWith(11);
+      expect(h.mappingFindAll).toHaveBeenCalledWith(undefined, 11);
+      // The platform-wide loaders were never called directly by the service.
+      expect(h.orgList).toHaveBeenCalledTimes(h.orgListByTenant.mock.calls.length);
+      expect(h.deviceFindAll).toHaveBeenCalledTimes(h.deviceListByTenant.mock.calls.length);
     });
 
     it('an unconfined platform admin CAN resolve any tenant’s org', async () => {

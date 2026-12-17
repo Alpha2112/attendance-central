@@ -66,10 +66,14 @@ export class TenantHostResolver {
     } else {
       const root = this.rootDomain();
       if (noPort === root || noPort === `www.${root}`) {
-        return { subdomain: null, isApex: noPort === root, isReservedLabel: noPort === `www.${root}` };
+        return {
+          subdomain: null,
+          isApex: noPort === root,
+          isReservedLabel: noPort === `www.${root}`,
+        };
       }
       if (noPort.endsWith(`.${root}`)) {
-        label = noPort.slice(0, -(`.${root}`).length).split('.')[0] || null;
+        label = noPort.slice(0, -`.${root}`.length).split('.')[0] || null;
       }
     }
 
@@ -108,7 +112,10 @@ export class TenantHostResolver {
     return null;
   }
 
-  private toMatch(row: Record<string, unknown>, matchedBy: 'subdomain' | 'custom_domain'): TenantHostMatch {
+  private toMatch(
+    row: Record<string, unknown>,
+    matchedBy: 'subdomain' | 'custom_domain',
+  ): TenantHostMatch {
     return {
       id: Number(row.id),
       name: String(row.name),

@@ -48,6 +48,11 @@ export interface DeliveryRecord {
 export interface DeliveryListResult {
   items: DeliveryRecord[];
   total: number;
+  // Keyset cursor for the next page (DB-1): pass back as `cursorId` to fetch older
+  // records. Null when there are no more rows. `latest_id` is a unique, monotonic
+  // surrogate for "most-recent attempt first", so paging is stable (offset paging
+  // over a non-unique timestamp could skip or duplicate rows).
+  nextCursor: { id: number } | null;
 }
 
 export interface DeliveryAttemptDetail {

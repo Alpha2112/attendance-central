@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   Boxes,
@@ -23,6 +23,21 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { StatTile } from '@/components/stat-tile';
 import { Can } from '@/components/can';
+import {
+  AdministratorFields,
+  ContactFields,
+  OrganizationFields,
+  TenantField,
+  TenantReview,
+  TimezoneField,
+  WorkspaceAddressField,
+  emptyTenantForm,
+  validateAdministrator,
+  validateContact,
+  validateOrganization,
+  type TenantFormErrors,
+  type TenantFormValues,
+} from '@/components/tenant-form/tenant-form';
 
 interface Stats {
   total: number;
@@ -525,12 +540,12 @@ export default function TenantsPage() {
 
       {toast && (
         <div
-          className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' : 'bg-rose-950/90 border-rose-500/50 text-rose-200'}`}
+          className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' : 'bg-danger-950/90 border-danger-500/50 text-danger-200'}`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400" />
           ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400" />
+            <AlertCircle className="h-4 w-4 text-danger-400" />
           )}
           {toast.text}
         </div>
@@ -543,7 +558,7 @@ function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
     ACTIVE: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
     PENDING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
-    SUSPENDED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    SUSPENDED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
     ARCHIVED: 'bg-muted text-muted-foreground border-border',
   };
   return (
@@ -557,7 +572,7 @@ function VerifyBadge({ status, method }: { status: string; method: string | null
     VERIFIED: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
     PENDING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
     UNVERIFIED: 'bg-muted text-muted-foreground border-border',
-    REJECTED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    REJECTED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
   };
   return (
     <Badge variant="outline" className={`text-[10px] ${map[status] ?? ''}`}>
@@ -631,33 +646,27 @@ function ProvisionWizard({
 }) {
   const [step, setStep] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [f, setF] = useState({
-    organizationName: '',
-    tenantCode: '',
-    subdomain: '',
-    businessType: '',
-    industry: '',
-    registrationNumber: '',
-    orgEmail: '',
-    phone: '',
-    website: '',
-    country: '',
-    address: '',
-    timezone: 'UTC',
-    currency: '',
-    adminFullName: '',
-    adminEmail: '',
-    verifyMethod: 'EMAIL' as 'EMAIL' | 'DIRECT',
-    verificationNote: '',
-  });
-  const set = (k: keyof typeof f, v: string) => setF((s) => ({ ...s, [k]: v }));
+  // Shared tenant fields (also used by the public /register) + admin-only options.
+  const [f, setF] = useState<TenantFormValues>(() => emptyTenantForm('UTC'));
+  const [verifyMethod, setVerifyMethod] = useState<'EMAIL' | 'DIRECT'>('EMAIL');
+  const [verificationNote, setVerificationNote] = useState('');
+  const [errors, setErrors] = useState<TenantFormErrors>({});
+  const set = useCallback((k: keyof TenantFormValues, v: string) => {
+    setF((s) => ({ ...s, [k]: v }));
+    setErrors((e) => ({ ...e, [k]: undefined }));
+  }, []);
 
-  const canNext = useMemo(() => {
-    if (step === 0) return f.organizationName.trim().length > 0;
-    if (step === 1)
-      return f.adminFullName.trim() && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.adminEmail.trim());
-    return true;
-  }, [step, f]);
+  const stepErrors = (i: number): TenantFormErrors => {
+    if (i === 0) return { ...validateOrganization(f), ...validateContact(f) };
+    if (i === 1) return validateAdministrator(f);
+    return {};
+  };
+
+  const next = () => {
+    const e = stepErrors(step);
+    setErrors(e);
+    if (Object.keys(e).length === 0) setStep((s) => s + 1);
+  };
 
   const submit = async () => {
     setBusy(true);
@@ -665,7 +674,7 @@ function ProvisionWizard({
       const res = await fetch('/api/tenant-management', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(f),
+        body: JSON.stringify({ ...f, verifyMethod, verificationNote }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.error?.message || data?.message || 'Provisioning failed');
@@ -692,71 +701,21 @@ function ProvisionWizard({
           />
         ))}
       </div>
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div className="flex-1 overflow-y-auto p-4 space-y-4">
         {step === 0 && (
-          <div className="grid grid-cols-2 gap-3">
-            <WField
-              label="Organization name *"
-              value={f.organizationName}
-              onChange={(v) => set('organizationName', v)}
-            />
-            <WField
-              label="Tenant code (optional)"
-              value={f.tenantCode}
-              onChange={(v) => set('tenantCode', v)}
-              placeholder="auto-generated"
-              mono
-            />
-            <WField
+          <>
+            <OrganizationFields f={f} set={set} errors={errors} showTenantCode />
+            <WorkspaceAddressField
               label="Workspace subdomain (optional)"
               value={f.subdomain}
-              onChange={(v) => set('subdomain', v.toLowerCase())}
-              placeholder="auto-generated"
-              mono
+              onChange={(v) => set('subdomain', v)}
             />
-            <WField
-              label="Business type"
-              value={f.businessType}
-              onChange={(v) => set('businessType', v)}
-            />
-            <WField label="Industry" value={f.industry} onChange={(v) => set('industry', v)} />
-            <WField
-              label="Registration number"
-              value={f.registrationNumber}
-              onChange={(v) => set('registrationNumber', v)}
-            />
-            <WField
-              label="Organization email"
-              value={f.orgEmail}
-              onChange={(v) => set('orgEmail', v)}
-            />
-            <WField label="Phone" value={f.phone} onChange={(v) => set('phone', v)} />
-            <WField label="Website" value={f.website} onChange={(v) => set('website', v)} />
-            <WField label="Country" value={f.country} onChange={(v) => set('country', v)} />
-            <WField
-              label="Currency"
-              value={f.currency}
-              onChange={(v) => set('currency', v)}
-              placeholder="ETB / USD"
-            />
-            <div className="col-span-2">
-              <WField label="Address" value={f.address} onChange={(v) => set('address', v)} />
-            </div>
-          </div>
+            <ContactFields f={f} set={set} errors={errors} />
+          </>
         )}
         {step === 1 && (
           <div className="space-y-3">
-            <WField
-              label="Administrator full name *"
-              value={f.adminFullName}
-              onChange={(v) => set('adminFullName', v)}
-            />
-            <WField
-              label="Administrator email *"
-              value={f.adminEmail}
-              onChange={(v) => set('adminEmail', v)}
-              placeholder="admin@company.com"
-            />
+            <AdministratorFields f={f} set={set} errors={errors} />
             <p className="text-[11px] text-muted-foreground">
               The admin receives a secure invitation to set their password. No plaintext password is
               stored.
@@ -774,19 +733,14 @@ function ProvisionWizard({
         )}
         {step === 3 && (
           <div className="space-y-3">
-            <WField
-              label="Time zone"
-              value={f.timezone}
-              onChange={(v) => set('timezone', v)}
-              placeholder="UTC / Africa/Addis_Ababa"
-            />
+            <TimezoneField value={f.timezone} onChange={(v) => set('timezone', v)} />
             <div>
               <label className="text-xs font-semibold text-foreground mb-1 block">
                 Verification method
               </label>
               <select
-                value={f.verifyMethod}
-                onChange={(e) => set('verifyMethod', e.target.value)}
+                value={verifyMethod}
+                onChange={(e) => setVerifyMethod(e.target.value as 'EMAIL' | 'DIRECT')}
                 className="w-full h-9 rounded-md border border-input bg-background px-2 text-sm"
               >
                 <option value="EMAIL">
@@ -795,29 +749,30 @@ function ProvisionWizard({
                 <option value="DIRECT">Direct — verify the organization now (audited)</option>
               </select>
             </div>
-            {f.verifyMethod === 'DIRECT' && (
-              <WField
+            {verifyMethod === 'DIRECT' && (
+              <TenantField
                 label="Verification note"
-                value={f.verificationNote}
-                onChange={(v) => set('verificationNote', v)}
+                value={verificationNote}
+                onChange={setVerificationNote}
                 placeholder="e.g. verified business docs"
               />
             )}
           </div>
         )}
         {step === 4 && (
-          <div className="space-y-2 text-sm">
-            <Row k="Organization" v={f.organizationName} />
-            <Row k="Tenant code" v={f.tenantCode || '(auto)'} />
-            <Row k="Subdomain" v={f.subdomain || '(auto)'} />
-            <Row k="Industry" v={f.industry || '—'} />
-            <Row k="Admin" v={`${f.adminFullName} <${f.adminEmail}>`} />
-            <Row k="Time zone" v={f.timezone} />
-            <Row
-              k="Verification"
-              v={f.verifyMethod === 'DIRECT' ? 'Direct (now)' : 'Email (on invite accept)'}
+          <div className="space-y-3 text-sm">
+            <TenantReview
+              f={f}
+              extra={[
+                ['Tenant code', f.tenantCode || '(auto)'],
+                [
+                  'Verification',
+                  verifyMethod === 'DIRECT' ? 'Direct (now)' : 'Email (on invite accept)',
+                ],
+              ]}
+              onEdit={(s) => setStep(s === 'administrator' ? 1 : s === 'workspace' ? 3 : 0)}
             />
-            <p className="text-[11px] text-muted-foreground pt-2">
+            <p className="text-[11px] text-muted-foreground">
               Provisioning is transactional — the tenant, its root organization, the admin account
               and role are created together, or not at all.
             </p>
@@ -834,12 +789,7 @@ function ProvisionWizard({
           <ChevronLeft className="h-3.5 w-3.5 mr-1" /> Back
         </Button>
         {step < STEPS.length - 1 ? (
-          <Button
-            size="sm"
-            className="font-semibold"
-            disabled={!canNext}
-            onClick={() => setStep((s) => s + 1)}
-          >
+          <Button size="sm" className="font-semibold" onClick={next}>
             Next <ChevronRight className="h-3.5 w-3.5 ml-1" />
           </Button>
         ) : (
@@ -849,40 +799,6 @@ function ProvisionWizard({
         )}
       </div>
     </Drawer>
-  );
-}
-
-function Row({ k, v }: { k: string; v: string }) {
-  return (
-    <div className="flex justify-between gap-4 border-b border-border/40 py-1.5">
-      <span className="text-muted-foreground text-xs">{k}</span>
-      <span className="text-foreground text-xs font-medium text-right">{v}</span>
-    </div>
-  );
-}
-function WField({
-  label,
-  value,
-  onChange,
-  placeholder,
-  mono,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  placeholder?: string;
-  mono?: boolean;
-}) {
-  return (
-    <div>
-      <label className="text-xs font-semibold text-foreground mb-1 block">{label}</label>
-      <Input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        className={mono ? 'font-mono text-xs' : ''}
-      />
-    </div>
   );
 }
 

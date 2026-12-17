@@ -15,6 +15,8 @@ import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { PlansService, type PlanDto } from './plans.service.js';
 import { RequirePermissions, CurrentUser } from '../auth/decorators.js';
 import { type AuthUser } from '../auth/auth.types.js';
+import { PlanSchema } from './dto/plans.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 
 @ApiTags('Subscription Plans')
 @ApiBearerAuth()
@@ -32,15 +34,15 @@ export class PlansController {
 
   @Get(':id')
   @ApiOperation({ summary: 'Get a plan' })
-  public get(@Param('id', ParseIntPipe) id: number) {
-    return this.service.get(id);
+  public get(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: AuthUser) {
+    return this.service.get(id, user);
   }
 
   @Post()
   @RequirePermissions('plans.create')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Create a plan' })
-  public create(@Body() dto: PlanDto, @CurrentUser() user: AuthUser) {
+  public create(@Body(zodBody(PlanSchema)) dto: PlanDto, @CurrentUser() user: AuthUser) {
     return this.service.create(user, dto);
   }
 
@@ -49,7 +51,7 @@ export class PlansController {
   @ApiOperation({ summary: 'Update a plan' })
   public update(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: PlanDto,
+    @Body(zodBody(PlanSchema)) dto: PlanDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.update(user, id, dto);

@@ -1,5 +1,9 @@
 import { DatabaseClient } from '../pool.js';
-import { type RoleEntity, type PermissionEntity, type CreateRoleDto } from '../entities/rbac.entity.js';
+import {
+  type RoleEntity,
+  type PermissionEntity,
+  type CreateRoleDto,
+} from '../entities/rbac.entity.js';
 import { type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
 export class RoleRepository {
@@ -28,7 +32,13 @@ export class RoleRepository {
     const result = await this.client.query<ResultSetHeader>(
       `INSERT INTO roles (code, name, description, is_system, organization_id)
        VALUES (?, ?, ?, ?, ?)`,
-      [dto.code, dto.name, dto.description ?? null, dto.isSystem ? 1 : 0, dto.organizationId ?? null],
+      [
+        dto.code,
+        dto.name,
+        dto.description ?? null,
+        dto.isSystem ? 1 : 0,
+        dto.organizationId ?? null,
+      ],
     );
     return result.insertId;
   }
@@ -99,5 +109,43 @@ export class RoleRepository {
       [roleId],
     );
     return Number(rows[0]?.n ?? 0);
+  }
+
+  /** Permission count per role, in ONE query (role id → count; absent = 0). */
+  public async permissionCounts(roleIds: number[]): Promise<Map<number, number>> {
+    if (roleIds.length === 0) return new Map();
+    const rows = await this.client.query<Array<{ role_id: number; n: number } & RowDataPacket>>(
+      `SELECT role_id, COUNT(*) AS n FROM role_permissions
+        WHERE role_id IN (${roleIds.map(() => '?').join(', ')}) GROUP BY role_id`,
+      roleIds,
+    );
+    return new Map(rows.map((r) => [Number(r.role_id), Number(r.n)]));
+  }
+
+  /**
+   * Holder count per role, in ONE query. With `organizationIds` only users of
+   * those organizations are counted — so a tenant looking at a SHARED role sees
+   * its own holders, never other tenants'. `null` = platform-wide count.
+   */
+  public async userCounts(
+    roleIds: number[],
+    organizationIds: number[] | null,
+  ): Promise<Map<number, number>> {
+    if (roleIds.length === 0) return new Map();
+    if (organizationIds !== null && organizationIds.length === 0) return new Map();
+    const params: unknown[] = [...roleIds];
+    let orgClause = '';
+    if (organizationIds !== null) {
+      orgClause = ` AND u.organization_id IN (${organizationIds.map(() => '?').join(', ')})`;
+      params.push(...organizationIds);
+    }
+    const rows = await this.client.query<Array<{ role_id: number; n: number } & RowDataPacket>>(
+      `SELECT ur.role_id, COUNT(DISTINCT ur.user_id) AS n
+         FROM user_roles ur JOIN users u ON u.id = ur.user_id
+        WHERE ur.role_id IN (${roleIds.map(() => '?').join(', ')})${orgClause}
+        GROUP BY ur.role_id`,
+      params,
+    );
+    return new Map(rows.map((r) => [Number(r.role_id), Number(r.n)]));
   }
 }

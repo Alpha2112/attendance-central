@@ -2,10 +2,11 @@ import { Injectable, Inject, OnModuleInit, OnModuleDestroy } from '@nestjs/commo
 import type { AppLogger } from '@attendance/logging';
 import { LOGGER_TOKEN } from '../logging/logging.module.js';
 import { DevicesService } from './devices.service.js';
+import { admsSeenRecently } from '../punches/zkteco-adms.js';
 
 /**
  * Automatic ONLINE/OFFLINE status monitor for POLL-based vendors (Hikvision,
- * ZKTeco, Anviz).
+ * ZKTeco, Dahua). Anviz status comes from its collector (PunchesService).
  *
  * Suprema is intentionally EXCLUDED: its status is already maintained in real
  * time by the G-SDK gateway connect/disconnect events (see PunchesService), and
@@ -25,7 +26,10 @@ export class DeviceHealthMonitorRunner implements OnModuleInit, OnModuleDestroy 
   private sweeping = false;
 
   // Vendors whose status comes from active polling (not a persistent stream).
-  private static readonly POLLED_VENDORS = new Set(['HIKVISION', 'ZKTECO', 'ANVIZ', 'DAHUA']);
+  // ANVIZ is excluded: its collector connects every few seconds and sets
+  // ONLINE/OFFLINE itself — a second prober would only compete with it for a
+  // terminal that may accept a single TCP client.
+  private static readonly POLLED_VENDORS = new Set(['HIKVISION', 'ZKTECO', 'DAHUA']);
 
   private readonly intervalMs = Number(process.env['DEVICE_HEALTH_INTERVAL_MS'] ?? 15000);
 
@@ -60,7 +64,11 @@ export class DeviceHealthMonitorRunner implements OnModuleInit, OnModuleDestroy 
       const monitored = devices.filter(
         (d) =>
           DeviceHealthMonitorRunner.POLLED_VENDORS.has(String(d.vendor).toUpperCase()) &&
-          String(d.status).toUpperCase() !== 'STOPPED',
+          String(d.status).toUpperCase() !== 'STOPPED' &&
+          // A ZKTeco terminal that is calling in over ADMS push is ONLINE (the push
+          // receiver marks it). Its TCP port is often unreachable from here (NAT),
+          // so probing would wrongly flip it OFFLINE between check-ins.
+          !(String(d.vendor).toUpperCase() === 'ZKTECO' && admsSeenRecently(d.id)),
       );
 
       const results = await Promise.allSettled(

@@ -7,6 +7,12 @@ import { Cpu, ArrowLeft, Clock, CheckCircle2, AlertCircle, Radio, Shield, Zap } 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { useAuth } from '@/lib/auth';
+import {
+  PunchCollectionCard,
+  clockVerdict,
+  type CollectionStatus,
+} from '@/components/punch-collection-card';
 
 interface DeviceDetail {
   id: string;
@@ -48,6 +54,9 @@ interface RawDeviceApi {
 export default function DeviceDetailPage() {
   const params = useParams();
   const id = (params?.['id'] as string) || '2';
+  // Probing contacts the terminal (`devices.test`); locked, not hidden, without it.
+  const { can } = useAuth();
+  const canProbe = can('devices.test');
   const [device, setDevice] = useState<DeviceDetail>({
     id,
     code: 'DEV-HQ-HIK01',
@@ -66,6 +75,7 @@ export default function DeviceDetailPage() {
     branch: 'HQ - Main Tower',
   });
 
+  const [collection, setCollection] = useState<CollectionStatus | null>(null);
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<string | null>(null);
 
@@ -173,7 +183,12 @@ export default function DeviceDetailPage() {
             variant="outline"
             size="sm"
             className="h-8 gap-1.5 text-xs"
-            disabled={probing}
+            disabled={probing || !canProbe}
+            title={
+              canProbe
+                ? undefined
+                : 'Requires the "Test Device Connection" permission — ask a workspace admin.'
+            }
             onClick={handleProbeTest}
           >
             <Zap className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : 'text-amber-400'}`} />
@@ -188,13 +203,13 @@ export default function DeviceDetailPage() {
           className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
             probeResult.startsWith('✔')
               ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
-              : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+              : 'bg-danger-950/40 border-danger-500/40 text-danger-300'
           }`}
         >
           {probeResult.startsWith('✔') ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400" />
           ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400" />
+            <AlertCircle className="h-4 w-4 text-danger-400" />
           )}
           {probeResult}
         </div>
@@ -217,14 +232,24 @@ export default function DeviceDetailPage() {
 
         <Card className="border-border/60 bg-card/60 backdrop-blur-md">
           <CardHeader className="p-3 pb-1">
-            <CardDescription className="text-xs">RTC Hardware Clock</CardDescription>
-            <CardTitle className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+            <CardDescription className="text-xs">Terminal Clock</CardDescription>
+            <CardTitle
+              className={`text-sm font-semibold flex items-center gap-1.5 ${
+                clockVerdict(collection?.clock).tone === 'good'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : clockVerdict(collection?.clock).tone === 'off'
+                    ? 'text-foreground'
+                    : 'text-danger-600 dark:text-danger-400'
+              }`}
+            >
               <Clock className="h-4 w-4 text-primary" />
-              Drift: +0.2s
+              {clockVerdict(collection?.clock).title}
             </CardTitle>
           </CardHeader>
           <CardContent className="p-3 pt-1 text-[11px] text-muted-foreground font-mono">
-            Synchronized with Server UTC
+            {collection?.clock.terminalUtcOffset
+              ? `Terminal time zone: UTC${collection.clock.terminalUtcOffset}`
+              : 'Measured from pushed punches'}
           </CardContent>
         </Card>
 
@@ -233,7 +258,26 @@ export default function DeviceDetailPage() {
             <CardDescription className="text-xs">Ingestion Mode</CardDescription>
             <CardTitle className="text-sm font-semibold text-foreground flex items-center gap-1.5">
               <Radio className="h-4 w-4 text-sky-400" />
-              {device.connectionMode}
+              {/* What is actually happening, not the configured label. */}
+              {collection?.stream?.supported
+                ? collection.stream.state === 'CONNECTED'
+                  ? 'Live stream + catch-up'
+                  : 'Catch-up (stream reconnecting)'
+                : collection?.push.kind === 'ADMS'
+                  ? collection.push.active
+                    ? 'Push (Cloud Server)'
+                    : collection.push.urlConfigured
+                      ? 'Push (waiting for terminal)'
+                      : 'Push off'
+                  : collection
+                    ? collection.push.active
+                      ? collection.pull.supported
+                        ? 'Push + backup pull'
+                        : 'Push'
+                      : collection.pull.supported
+                        ? 'Pull (live)'
+                        : 'Push'
+                    : device.connectionMode}
             </CardTitle>
           </CardHeader>
           <CardContent className="p-3 pt-1 text-[11px] text-muted-foreground font-mono">
@@ -254,6 +298,9 @@ export default function DeviceDetailPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* How punches are being collected right now (push / pull) */}
+      <PunchCollectionCard deviceId={id} onStatus={setCollection} />
 
       {/* Specifications & Recent Events */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { classifyHost } from '@/lib/host';
+import { clientIpFrom, proxySharedSecret, signedContextHeaders } from '@/lib/proxy-signing';
 
 /**
  * Centralized API proxy. Forwards every /api/* dashboard call to the backend
@@ -26,11 +27,32 @@ async function proxy(request: NextRequest, segments: string[]): Promise<NextResp
   // to that tenant — a user acting inside a tenant workspace operates on that
   // tenant, and on the admin host a super admin is confined to their own tenant.
   // localhost / auth / landing send nothing, so behavior there is unchanged.
+  //
+  // The context (and the browser's IP, for per-user rate limits + audit) is
+  // signed with PROXY_SHARED_SECRET; the API drops any it cannot verify, so a
+  // client that reaches the API directly cannot claim a workspace or an IP.
   const workspace = classifyHost(request.headers.get('host'));
-  if (workspace.kind === 'tenant' || workspace.kind === 'admin') {
-    headers['x-workspace-kind'] = workspace.kind;
-    if (workspace.subdomain) headers['x-workspace-subdomain'] = workspace.subdomain;
+  const scoped = workspace.kind === 'tenant' || workspace.kind === 'admin';
+  let secret: string;
+  try {
+    secret = proxySharedSecret();
+  } catch {
+    return NextResponse.json(
+      { success: false, error: { code: 'PROXY_MISCONFIGURED', message: 'Service unavailable.' } },
+      { status: 503 },
+    );
   }
+  Object.assign(
+    headers,
+    signedContextHeaders(
+      {
+        kind: scoped ? workspace.kind : '',
+        subdomain: scoped ? (workspace.subdomain ?? '') : '',
+        clientIp: clientIpFrom((n) => request.headers.get(n)),
+      },
+      secret,
+    ),
+  );
 
   // Forward the browser's origin (the workspace host the user is actually on) so
   // the backend can build same-origin redirect URLs — e.g. the simulated payment

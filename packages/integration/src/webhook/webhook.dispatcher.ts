@@ -32,6 +32,11 @@ export interface IntegrationSubscriptionDetails {
   timeoutMs: number;
   /** Optional per-subscription routing filter (branchId / deviceCode / punchType). */
   filterRules?: Record<string, unknown> | null;
+  /**
+   * The receiver is PAUSED (or PENDING activation): its events are HELD — kept
+   * in the outbox and delivered once it is ACTIVE again — never dropped.
+   */
+  deliveryHeld?: boolean;
 }
 
 export class WebhookDispatcher {

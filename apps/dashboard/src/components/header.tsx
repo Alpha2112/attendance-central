@@ -1,7 +1,9 @@
 'use client';
 
+import Link from 'next/link';
+
 import React from 'react';
-import { Bell, ArrowUpRight, Sun, Moon, Laptop, LogOut } from 'lucide-react';
+import { Bell, ArrowUpRight, Sun, Moon, Laptop, LogOut, KeyRound, Menu } from 'lucide-react';
 import { CommandPalette } from './command-palette';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
@@ -25,14 +27,22 @@ function userInitials(name: string): string {
   );
 }
 
-export function Header() {
+export function Header({ onMenuClick }: { onMenuClick?: () => void } = {}) {
   const { setTheme, resolvedTheme } = useTheme();
   const { user, logout } = useAuth();
 
   return (
-    <header className="h-14 border-b border-border bg-card/80 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-20 transition-colors">
-      {/* Left: Global search (⌘K command palette) */}
-      <div className="flex items-center gap-6">
+    <header className="h-14 border-b border-border bg-card/80 backdrop-blur-md px-4 md:px-6 flex items-center justify-between sticky top-0 z-20 transition-colors">
+      {/* Left: mobile menu toggle (below md) + global search (⌘K command palette) */}
+      <div className="flex items-center gap-3 md:gap-6">
+        <button
+          type="button"
+          onClick={onMenuClick}
+          aria-label="Open navigation menu"
+          className="md:hidden flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+        >
+          <Menu className="h-5 w-5" />
+        </button>
         <CommandPalette />
       </div>
 
@@ -88,6 +98,7 @@ export function Header() {
         <Button
           variant="ghost"
           size="icon"
+          aria-label="Notifications"
           className="h-8 w-8 text-muted-foreground hover:text-foreground"
         >
           <Bell className="w-4 h-4" />
@@ -95,7 +106,10 @@ export function Header() {
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button className="flex items-center gap-2.5 pl-3 border-l border-border cursor-pointer">
+            <button
+              aria-label="Account menu"
+              className="flex items-center gap-2.5 pl-3 border-l border-border cursor-pointer"
+            >
               <Avatar className="h-8 w-8 border border-border">
                 <AvatarFallback className="bg-primary/10 text-primary font-bold text-xs">
                   {user ? userInitials(user.fullName) : 'U'}
@@ -118,6 +132,12 @@ export function Header() {
                 <p className="text-[10px] text-muted-foreground">{user.email}</p>
               </div>
             )}
+            <DropdownMenuItem asChild className="cursor-pointer gap-2">
+              <Link href="/account/security">
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>Two-step sign-in</span>
+              </Link>
+            </DropdownMenuItem>
             <DropdownMenuItem onClick={logout} className="cursor-pointer gap-2 text-red-500">
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign out</span>

@@ -3,6 +3,7 @@ import './globals.css';
 import { ChunkErrorListener } from '../components/chunk-error-listener';
 import { ThemeProvider } from '../components/theme-provider';
 import { AuthProvider } from '@/lib/auth';
+import { EntitlementsProvider } from '@/lib/entitlements';
 import { AppShell } from '../components/app-shell';
 import { GlobalLoader } from '../components/global-loader';
 
@@ -39,8 +40,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <ThemeProvider defaultTheme="light">
           <ChunkErrorListener />
           <AuthProvider>
-            <GlobalLoader />
-            <AppShell>{children}</AppShell>
+            <EntitlementsProvider>
+              <GlobalLoader />
+              <AppShell>{children}</AppShell>
+            </EntitlementsProvider>
           </AuthProvider>
         </ThemeProvider>
       </body>

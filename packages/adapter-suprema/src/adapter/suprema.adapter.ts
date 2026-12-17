@@ -27,6 +27,25 @@ import { EventCodeCatalog, isPunchEvent } from '../events/event-codes.js';
 import { mapGsdkEventToRawAttendance, SUPREMA_ADAPTER_TAG } from '../events/event-mapper.js';
 import { classifySupremaError } from '../client/error-classifier.js';
 
+/**
+ * Fail closed in production: the gateway channel carries every punch and can set
+ * terminal clocks, so it must be TLS-pinned (SUPREMA_GATEWAY_CA_CERT). A plaintext
+ * channel is allowed in production only with an explicit, auditable opt-out
+ * (SUPREMA_GATEWAY_ALLOW_INSECURE=true, e.g. gateway on the same host/loopback).
+ */
+export function assertGatewayTransportAllowed(
+  caCertPath: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  if (caCertPath) return;
+  if (env['NODE_ENV'] !== 'production') return;
+  if (env['SUPREMA_GATEWAY_ALLOW_INSECURE'] === 'true') return;
+  throw new Error(
+    'Suprema gateway TLS is required in production: set SUPREMA_GATEWAY_CA_CERT to the ' +
+      "gateway's CA certificate (or SUPREMA_GATEWAY_ALLOW_INSECURE=true to accept a plaintext channel).",
+  );
+}
+
 const MOCK_HOSTS = new Set([
   '127.0.0.1',
   'localhost',
@@ -106,6 +125,7 @@ export class SupremaDeviceAdapter implements AttendanceDeviceAdapter, RealtimeAt
 
   private getClient(): GatewayClient {
     if (!this.client) {
+      assertGatewayTransportAllowed(this.caCertPath);
       this.client = this.clientFactory({
         address: this.gatewayAddress,
         caCertPath: this.caCertPath,
@@ -184,7 +204,18 @@ export class SupremaDeviceAdapter implements AttendanceDeviceAdapter, RealtimeAt
         'Suprema G-SDK connection test failed',
       );
       let message = classified.message;
-      if (/UNAVAILABLE|ECONNREFUSED|ETIMEDOUT|No connection established/i.test(message)) {
+      const target = this.getConnectionManager().resolveTarget(device);
+      if (
+        /CANCELLED|DEADLINE_EXCEEDED|Cannot connect|timed out|i\/o timeout/i.test(message) &&
+        !/ECONNREFUSED|No connection established/i.test(message)
+      ) {
+        // The gateway answered but could not reach the terminal (or gave up
+        // waiting) — say so plainly instead of a raw gRPC status.
+        message =
+          `The Suprema gateway could not reach the terminal at ${target.ipAddr}:${target.port}. ` +
+          'Check the IP and port, that the terminal is powered on, and that the gateway ' +
+          'machine/container can reach the terminal’s network.';
+      } else if (/UNAVAILABLE|ECONNREFUSED|ETIMEDOUT|No connection established/i.test(message)) {
         message +=
           ' — ensure the Suprema Device Gateway is running and reachable at ' +
           `${this.gatewayAddress} (set SUPREMA_GATEWAY_ADDR / SUPREMA_GATEWAY_CA_CERT).`;
@@ -307,6 +338,23 @@ export class SupremaDeviceAdapter implements AttendanceDeviceAdapter, RealtimeAt
     const manager = this.getConnectionManager();
     const deviceId = await manager.ensureConnected(device);
     await this.getClient().setTime(deviceId, Math.floor(timestamp.getTime() / 1000));
+  }
+
+  /**
+   * The terminal's own configured UTC offset in seconds (e.g. 10800 = GMT+3),
+   * read from the terminal through the gateway, so punch wall times match what
+   * the terminal shows without trusting a hand-typed timezone. Null when the
+   * gateway client cannot read it (simulated host or a client without support).
+   */
+  public async getTerminalUtcOffsetSeconds(device: DeviceModel): Promise<number | null> {
+    const host = device.host ?? '127.0.0.1';
+    if (this.isMockHost(host)) return null;
+    const client = this.getClient();
+    if (typeof client.getTimeZoneOffset !== 'function') return null;
+    const deviceId = await this.getConnectionManager().ensureConnected(device);
+    const offset = await client.getTimeZoneOffset(deviceId);
+    // Real zones span UTC-12..UTC+14; anything else is a bad reading.
+    return Number.isFinite(offset) && Math.abs(offset) <= 14 * 3600 ? offset : null;
   }
 
   /**

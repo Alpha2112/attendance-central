@@ -124,7 +124,11 @@ export class PlatformService {
     const churnBy = new Map(churnRows.map((r) => [key(r.d), this.n(r.n)]));
 
     const series: Array<Record<string, number | string>> = [];
-    for (let t = new Date(`${fromDay}T00:00:00Z`); key(t) <= toDay; t = new Date(t.getTime() + 86_400_000)) {
+    for (
+      let t = new Date(`${fromDay}T00:00:00Z`);
+      key(t) <= toDay;
+      t = new Date(t.getTime() + 86_400_000)
+    ) {
       const d = key(t);
       series.push({
         date: d,
@@ -197,7 +201,8 @@ export class PlatformService {
       windowTotals.churned += Number(row.churned);
     }
 
-    const currency = planDistribution.find((p) => p.mrr > 0)?.currency ?? planDistribution[0]?.currency ?? 'USD';
+    const currency =
+      planDistribution.find((p) => p.mrr > 0)?.currency ?? planDistribution[0]?.currency ?? 'USD';
 
     return {
       range: { from: fromDay, to: toDay },
@@ -234,14 +239,7 @@ export class PlatformService {
            churned_subscriptions = VALUES(churned_subscriptions),
            revenue = VALUES(revenue),
            payments_count = VALUES(payments_count)`,
-        [
-          row.date,
-          row.signups,
-          row.newSubscriptions,
-          row.churned,
-          row.revenue,
-          row.payments,
-        ],
+        [row.date, row.signups, row.newSubscriptions, row.churned, row.revenue, row.payments],
       );
     }
   }
@@ -266,60 +264,72 @@ export class PlatformService {
     };
 
     // Database reachability.
-    const database = await safe(async () => {
-      await this.db.query('SELECT 1');
-      return { ok: true };
-    }, { ok: false });
+    const database = await safe(
+      async () => {
+        await this.db.query('SELECT 1');
+        return { ok: true };
+      },
+      { ok: false },
+    );
 
     // Webhook delivery over the last 24h (success = HTTP 2xx).
-    const webhooks = await safe(async () => {
-      const rows = (await this.db.query(
-        `SELECT COUNT(*) total,
+    const webhooks = await safe(
+      async () => {
+        const rows = (await this.db.query(
+          `SELECT COUNT(*) total,
                 SUM(http_status_code >= 200 AND http_status_code < 300) ok,
                 SUM(http_status_code IS NULL OR http_status_code < 200 OR http_status_code >= 300) failed
            FROM delivery_attempts
           WHERE created_at >= DATE_SUB(NOW(6), INTERVAL 24 HOUR)`,
-      )) as any[];
-      const r = rows[0] ?? {};
-      const total = this.n(r.total);
-      const ok = this.n(r.ok);
-      return {
-        windowHours: 24,
-        total,
-        delivered: ok,
-        failed: this.n(r.failed),
-        successRate: total > 0 ? Math.round((ok / total) * 1000) / 10 : null,
-      };
-    }, { windowHours: 24, total: 0, delivered: 0, failed: 0, successRate: null });
+        )) as any[];
+        const r = rows[0] ?? {};
+        const total = this.n(r.total);
+        const ok = this.n(r.ok);
+        return {
+          windowHours: 24,
+          total,
+          delivered: ok,
+          failed: this.n(r.failed),
+          successRate: total > 0 ? Math.round((ok / total) * 1000) / 10 : null,
+        };
+      },
+      { windowHours: 24, total: 0, delivered: 0, failed: 0, successRate: null },
+    );
 
     // Outbox backlog by status (all-time pending / failed are what matter).
-    const outbox = await safe(async () => {
-      const rows = (await this.db.query(
-        `SELECT status, COUNT(*) n FROM outbox_events GROUP BY status`,
-      )) as any[];
-      const byStatus: Record<string, number> = {};
-      for (const r of rows) byStatus[String(r.status)] = this.n(r.n);
-      return {
-        byStatus,
-        pending: byStatus['PENDING'] ?? 0,
-        failed: byStatus['FAILED'] ?? 0,
-      };
-    }, { byStatus: {}, pending: 0, failed: 0 });
+    const outbox = await safe(
+      async () => {
+        const rows = (await this.db.query(
+          `SELECT status, COUNT(*) n FROM outbox_events GROUP BY status`,
+        )) as any[];
+        const byStatus: Record<string, number> = {};
+        for (const r of rows) byStatus[String(r.status)] = this.n(r.n);
+        return {
+          byStatus,
+          pending: byStatus['PENDING'] ?? 0,
+          failed: byStatus['FAILED'] ?? 0,
+        };
+      },
+      { byStatus: {}, pending: 0, failed: 0 },
+    );
 
     // Sync jobs over the last 24h.
-    const syncJobs = await safe(async () => {
-      const rows = (await this.db.query(
-        `SELECT status, COUNT(*) n FROM sync_jobs
+    const syncJobs = await safe(
+      async () => {
+        const rows = (await this.db.query(
+          `SELECT status, COUNT(*) n FROM sync_jobs
           WHERE created_at >= DATE_SUB(NOW(6), INTERVAL 24 HOUR) GROUP BY status`,
-      )) as any[];
-      const byStatus: Record<string, number> = {};
-      for (const r of rows) byStatus[String(r.status)] = this.n(r.n);
-      return {
-        windowHours: 24,
-        byStatus,
-        failed: byStatus['FAILED'] ?? 0,
-      };
-    }, { windowHours: 24, byStatus: {}, failed: 0 });
+        )) as any[];
+        const byStatus: Record<string, number> = {};
+        for (const r of rows) byStatus[String(r.status)] = this.n(r.n);
+        return {
+          windowHours: 24,
+          byStatus,
+          failed: byStatus['FAILED'] ?? 0,
+        };
+      },
+      { windowHours: 24, byStatus: {}, failed: 0 },
+    );
 
     const healthy =
       database.ok &&
@@ -345,7 +355,11 @@ export class PlatformService {
     const rows = (await this.db.query(
       `SELECT setting_key, value, description, updated_at FROM platform_settings ORDER BY setting_key ASC`,
     )) as any[];
-    const items = rows.map((r) => ({
+    // Two-step sign-in has its own card + endpoint (step-up, server lock), so it
+    // is never edited through this generic list.
+    const items = rows
+      .filter((r) => r.setting_key !== 'mfa_platform_admins_required')
+      .map((r) => ({
       key: r.setting_key,
       value: this.parseJson(r.value),
       type: PlatformService.SETTING_KEYS[r.setting_key] ?? 'string',
@@ -471,7 +485,13 @@ export class PlatformService {
     const res = (await this.db.query(
       `INSERT INTO impersonation_sessions (admin_user_id, tenant_id, reason, expires_at, ip_address)
        VALUES (?, ?, ?, DATE_ADD(NOW(6), INTERVAL ? MINUTE), ?)`,
-      [user.id, tenantId, reason?.slice(0, 500) ?? null, PlatformService.IMPERSONATION_TTL_MINUTES, ip ?? null],
+      [
+        user.id,
+        tenantId,
+        reason?.slice(0, 500) ?? null,
+        PlatformService.IMPERSONATION_TTL_MINUTES,
+        ip ?? null,
+      ],
     )) as any;
     const sessionId = Number(res?.insertId ?? 0);
 

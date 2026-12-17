@@ -25,8 +25,13 @@ export class CreateDeviceApiDto {
   @ApiPropertyOptional({ example: 'ISAPI', description: 'Communication protocol' })
   protocol?: string;
 
-  @ApiPropertyOptional({ example: 'PUSH', enum: ['PUSH', 'PULL', 'HYBRID', 'REALTIME'] })
-  connectionMode?: 'PUSH' | 'PULL' | 'HYBRID';
+  @ApiPropertyOptional({
+    enum: ['PUSH', 'PULL', 'HYBRID', 'REALTIME'],
+    deprecated: true,
+    description:
+      'Ignored — the collection mode is decided by the system from the vendor (Hikvision: push + backup pull; Suprema: real-time stream). Accepted for backward compatibility.',
+  })
+  connectionMode?: 'PUSH' | 'PULL' | 'HYBRID' | 'REALTIME';
 
   @ApiPropertyOptional({ example: 'admin', description: 'Device admin username' })
   username?: string;
@@ -42,6 +47,12 @@ export class CreateDeviceApiDto {
 
   @ApiPropertyOptional({ example: 'UTC', description: 'Device local timezone' })
   timezone?: string;
+
+  @ApiPropertyOptional({
+    example: 'CGXH201260001',
+    description: 'Terminal serial number (ZKTeco push identifies the terminal by it)',
+  })
+  serialNumber?: string;
 
   @ApiPropertyOptional({ example: 'ACTIVE', description: 'Initial device status' })
   status?: string;

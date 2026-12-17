@@ -46,7 +46,7 @@ export function MetricCard({
                 deltaType === 'positive' &&
                   'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20',
                 deltaType === 'negative' &&
-                  'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20',
+                  'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/20',
                 deltaType === 'neutral' && 'bg-muted text-muted-foreground border-border',
               )}
             >
@@ -75,7 +75,7 @@ export function MetricCard({
                   <ArrowUpRight className="h-3 w-3 text-emerald-500 shrink-0" />
                 )}
                 {deltaType === 'negative' && (
-                  <ArrowDownRight className="h-3 w-3 text-rose-500 shrink-0" />
+                  <ArrowDownRight className="h-3 w-3 text-danger-500 shrink-0" />
                 )}
               </div>
             )}

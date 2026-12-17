@@ -7,12 +7,17 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import crypto from 'node:crypto';
-import { DatabaseClient } from '@attendance/database';
+import { DatabaseClient, runInTransaction, bindToConnection } from '@attendance/database';
 import { AuditService } from '../audit/audit.service.js';
 import { MailerService } from '../mailer/mailer.service.js';
 import { type AuthUser } from '../auth/auth.types.js';
 import { toTenantContext } from '../auth/decorators.js';
 import { resolveWriteTenantId } from '../auth/tenant-scope.js';
+import {
+  assertTenantCanSelfServe,
+  selfServiceActivationSql,
+} from '../payments/tenant-activation.js';
+import { tenantAdminRoleMatch } from '../roles/tenant-admin-role.js';
 
 const CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no ambiguous chars
 
@@ -51,9 +56,14 @@ export class ActivationCodesService {
   }
 
   /** Records a FAILED redemption attempt. Never logs the code value itself. */
-  private auditFailed(user: AuthUser, reason: string, prefix: string | null): void {
+  private auditFailed(
+    user: AuthUser,
+    reason: string,
+    prefix: string | null,
+    tenantId: number | null = user.tenantId ?? null,
+  ): void {
     this.audit.record({
-      tenantId: user.tenantId ?? null,
+      tenantId,
       actorType: 'USER',
       actorId: String(user.id),
       actorName: user.fullName,
@@ -61,7 +71,7 @@ export class ActivationCodesService {
       module: 'Billing',
       description: `Activation code redemption failed (${reason})${prefix ? ` — ${prefix}-…` : ''}.`,
       resourceType: 'tenant',
-      resourceId: String(user.tenantId ?? ''),
+      resourceId: String(tenantId ?? ''),
       status: 'FAILED',
     });
   }
@@ -101,7 +111,7 @@ export class ActivationCodesService {
          JOIN organizations o ON o.id = u.organization_id
          JOIN user_roles ur ON ur.user_id = u.id
          JOIN roles r ON r.id = ur.role_id
-       WHERE o.tenant_id = ? AND r.code = 'TENANT_ADMIN'
+       WHERE o.tenant_id = ? AND ${tenantAdminRoleMatch('r')}
        ORDER BY u.created_at ASC LIMIT 1`,
       [dto.tenantId],
     )) as any[];
@@ -138,7 +148,9 @@ export class ActivationCodesService {
 
   /** The tenant admin redeems a code for THEIR tenant → activates it (+ plan). */
   public async redeem(user: AuthUser, code: string): Promise<Record<string, unknown>> {
-    if (user.tenantId == null)
+    // The ACTIVE workspace (a platform admin on a tenant host redeems for it).
+    const tenantId = resolveWriteTenantId(toTenantContext(user), user.tenantId);
+    if (tenantId == null)
       throw new BadRequestException('No tenant is associated with your account.');
     const hash = this.hash(code || '');
     if (!code) throw new BadRequestException('Enter an activation code.');
@@ -149,72 +161,69 @@ export class ActivationCodesService {
     )) as any[];
     const ac = rows[0];
     if (!ac) {
-      this.auditFailed(user, 'invalid or already used', null);
+      this.auditFailed(user, 'invalid or already used', null, tenantId);
       throw new BadRequestException('This activation code is invalid, used, or expired.');
     }
     if (ac.expires_at && new Date(ac.expires_at).getTime() < Date.now()) {
       await this.db.query("UPDATE activation_codes SET status = 'EXPIRED' WHERE id = ?", [ac.id]);
-      this.auditFailed(user, 'expired', ac.code_prefix);
+      this.auditFailed(user, 'expired', ac.code_prefix, tenantId);
       throw new BadRequestException('This activation code has expired.');
     }
-    if (Number(ac.tenant_id) !== user.tenantId) {
-      this.auditFailed(user, 'not valid for this tenant', ac.code_prefix);
+    if (Number(ac.tenant_id) !== tenantId) {
+      this.auditFailed(user, 'not valid for this tenant', ac.code_prefix, tenantId);
       throw new BadRequestException('This activation code is not valid for your account.');
     }
 
-    // Consume the code (single-use, race-safe).
-    const upd = (await this.db.query(
-      "UPDATE activation_codes SET status = 'REDEEMED', redeemed_at = NOW(6), redeemed_by_user_id = ? WHERE id = ? AND status = 'ACTIVE'",
-      [user.id, ac.id],
-    )) as any;
-    if (!upd?.affectedRows) {
-      this.auditFailed(user, 'already used', ac.code_prefix);
+    // Consume the code, verify the workspace and apply the plan ATOMICALLY: a
+    // failure midway must not burn the code without granting what it promised.
+    // A suspended/archived workspace is refused and the code stays unused.
+    let planCode: string | null = null;
+    const consumed = await runInTransaction(this.db, async (conn) => {
+      const tx = bindToConnection(conn);
+      await assertTenantCanSelfServe(tx, tenantId, true);
+      const upd = (await tx.query(
+        "UPDATE activation_codes SET status = 'REDEEMED', redeemed_at = NOW(6), redeemed_by_user_id = ? WHERE id = ? AND status = 'ACTIVE'",
+        [user.id, ac.id],
+      )) as any;
+      if (!upd?.affectedRows) return false; // race: someone else just used it
+
+      await tx.query(selfServiceActivationSql('CODE'), [tenantId]);
+
+      if (ac.plan_id) {
+        const planRows = (await tx.query('SELECT code FROM plans WHERE id = ? LIMIT 1', [
+          ac.plan_id,
+        ])) as any[];
+        planCode = planRows[0]?.code ?? null;
+        const cycle = ac.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
+        const now = new Date();
+        const end = new Date(now);
+        end.setMonth(end.getMonth() + (cycle === 'ANNUAL' ? 12 : 1));
+        await tx.query(
+          `INSERT INTO subscriptions (tenant_id, plan_id, status, billing_cycle, current_period_start, current_period_end)
+           VALUES (?, ?, 'ACTIVE', ?, ?, ?)
+           ON DUPLICATE KEY UPDATE plan_id = VALUES(plan_id), status = 'ACTIVE', billing_cycle = VALUES(billing_cycle),
+             current_period_start = VALUES(current_period_start), current_period_end = VALUES(current_period_end),
+             grace_until = NULL, canceled_at = NULL`,
+          [tenantId, ac.plan_id, cycle, now, end],
+        );
+      }
+      return true;
+    });
+    if (!consumed) {
+      this.auditFailed(user, 'already used', ac.code_prefix, tenantId);
       throw new BadRequestException('This activation code was just used.');
     }
 
-    // Activate the tenant (verification method CODE).
-    await this.db.query(
-      `UPDATE tenants
-         SET status = CASE WHEN status IN ('PENDING','SUSPENDED') THEN 'ACTIVE' ELSE status END,
-             verification_status = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
-               THEN 'VERIFIED' ELSE verification_status END,
-             verification_method = CASE WHEN verification_status IN ('UNVERIFIED','PENDING')
-               THEN 'CODE' ELSE verification_method END,
-             verified_at = CASE WHEN verification_status IN ('UNVERIFIED','PENDING') THEN NOW(6) ELSE verified_at END
-       WHERE id = ?`,
-      [user.tenantId],
-    );
-
-    // Assign the granted plan, if any.
-    let planCode: string | null = null;
-    if (ac.plan_id) {
-      const planRows = (await this.db.query('SELECT code FROM plans WHERE id = ? LIMIT 1', [
-        ac.plan_id,
-      ])) as any[];
-      planCode = planRows[0]?.code ?? null;
-      const cycle = ac.billing_cycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
-      const now = new Date();
-      const end = new Date(now);
-      end.setMonth(end.getMonth() + (cycle === 'ANNUAL' ? 12 : 1));
-      await this.db.query(
-        `INSERT INTO subscriptions (tenant_id, plan_id, status, billing_cycle, current_period_start, current_period_end)
-         VALUES (?, ?, 'ACTIVE', ?, ?, ?)
-         ON DUPLICATE KEY UPDATE plan_id = VALUES(plan_id), status = 'ACTIVE', billing_cycle = VALUES(billing_cycle),
-           current_period_start = VALUES(current_period_start), current_period_end = VALUES(current_period_end),
-           grace_until = NULL, canceled_at = NULL`,
-        [user.tenantId, ac.plan_id, cycle, now, end],
-      );
-    }
-
     this.audit.record({
+      tenantId,
       actorType: 'USER',
       actorId: String(user.id),
       actorName: user.fullName,
       action: 'ACTIVATION_CODE_REDEEMED',
       module: 'Billing',
-      description: `Redeemed activation code ${ac.code_prefix}-…${planCode ? ` (plan ${planCode})` : ''}; tenant activated.`,
+      description: `Redeemed activation code ${ac.code_prefix}-…${planCode ? ` (plan ${planCode})` : ''}; workspace verified.`,
       resourceType: 'tenant',
-      resourceId: String(user.tenantId),
+      resourceId: String(tenantId),
       status: 'SUCCESS',
     });
 

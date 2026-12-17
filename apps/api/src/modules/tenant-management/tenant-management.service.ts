@@ -24,6 +24,7 @@ import {
   type LifecycleAction,
   type BulkTenantDto,
 } from './dto/tenant-management.dto.js';
+import { tenantAdminRoleMatch } from '../roles/tenant-admin-role.js';
 
 /**
  * Platform-admin Tenant Management console (SaaS Phase 2.5).
@@ -663,7 +664,7 @@ export class TenantManagementService {
          JOIN user_roles ur ON ur.user_id = u.id
          JOIN roles r ON r.id = ur.role_id
        SET u.email_verified_at = COALESCE(u.email_verified_at, NOW(6))
-       WHERE o.tenant_id = ? AND r.code = 'TENANT_ADMIN'`,
+       WHERE o.tenant_id = ? AND ${tenantAdminRoleMatch('r')}`,
       [id],
     )) as any;
     const verified = Number(res?.affectedRows ?? 0);
@@ -720,7 +721,7 @@ export class TenantManagementService {
          JOIN organizations o ON o.id = u.organization_id
          JOIN user_roles ur ON ur.user_id = u.id
          JOIN roles r ON r.id = ur.role_id
-       WHERE o.tenant_id = ? AND r.code = 'TENANT_ADMIN'
+       WHERE o.tenant_id = ? AND ${tenantAdminRoleMatch('r')}
        ORDER BY u.created_at ASC LIMIT 1`,
       [id],
     )) as any[];

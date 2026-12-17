@@ -39,8 +39,8 @@ const FEATURES = [
   ['manual_sync', 'Manual sync'],
   ['bulk_import', 'Bulk import'],
   ['webhooks', 'Webhooks'],
-  ['manual_webhook_delivery', 'Manual webhook delivery'],
   ['punch_log_recovery', 'Punch log recovery'],
+  ['export', 'Data export'],
 ] as const;
 
 const emptyPlan = (): Plan => ({
@@ -191,7 +191,7 @@ export default function PlansPage() {
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-7 text-xs text-rose-500 border-rose-500/30"
+                      className="h-7 text-xs text-danger-500 border-danger-500/30"
                       onClick={() => setDeleting(p)}
                     >
                       <Trash2 className="h-3 w-3" />
@@ -243,12 +243,12 @@ export default function PlansPage() {
 
       {toast && (
         <div
-          className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' : 'bg-rose-950/90 border-rose-500/50 text-rose-200'}`}
+          className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' : 'bg-danger-950/90 border-danger-500/50 text-danger-200'}`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400" />
           ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400" />
+            <AlertCircle className="h-4 w-4 text-danger-400" />
           )}
           {toast.text}
         </div>
@@ -444,7 +444,7 @@ function ConfirmDrawer({
         </Button>
         <Button
           size="sm"
-          className="bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+          className="bg-danger-600 hover:bg-danger-700 text-white font-semibold"
           disabled={busy}
           onClick={() => {
             setBusy(true);

@@ -92,7 +92,7 @@ export default function SettingsPage() {
       name: 'Redis 7.2',
       role: 'Distributed locks & heartbeats',
       icon: Server,
-      color: 'text-rose-500',
+      color: 'text-danger-500',
     },
     {
       key: 'kafka' as const,
@@ -208,7 +208,7 @@ export default function SettingsPage() {
                     className={`text-[10px] font-mono ${
                       up
                         ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                        : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                        : 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30'
                     }`}
                   >
                     {loading && !health ? '…' : up ? 'HEALTHY' : 'DOWN'}

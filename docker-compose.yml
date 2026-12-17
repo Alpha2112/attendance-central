@@ -12,8 +12,20 @@ services:
       - '${MYSQL_PORT:-3307}:3306'
     volumes:
       - mysql_data:/var/lib/mysql
+      # Fresh volumes only: creates attendance_test for integration tests.
+      - ./infra/mysql/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: [ 'CMD', 'mysqladmin', 'ping', '-h', 'localhost', '-u', 'attendance_user', '-pattendance_pass' ]
+      test:
+        [
+          'CMD',
+          'mysqladmin',
+          'ping',
+          '-h',
+          'localhost',
+          '-u',
+          'attendance_user',
+          '-pattendance_pass',
+        ]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -23,13 +35,13 @@ services:
     image: redis:7.2-alpine
     container_name: attendance-redis
     restart: unless-stopped
-    command: [ 'redis-server', '--requirepass', 'redis_password' ]
+    command: ['redis-server', '--requirepass', 'redis_password']
     ports:
       - '7379:6379'
     volumes:
       - redis_data:/data
     healthcheck:
-      test: [ 'CMD', 'redis-cli', '-a', 'redis_password', 'ping' ]
+      test: ['CMD', 'redis-cli', '-a', 'redis_password', 'ping']
       interval: 5s
       timeout: 3s
       retries: 5
@@ -40,14 +52,19 @@ services:
     container_name: attendance-kafka
     restart: unless-stopped
     ports:
-      - '9092:9092'
-      - '9094:9094'
+      # Host port for the broker, configurable via KAFKA_HOST_PORT (.env), default 19092.
+      # The conventional 9092 is avoided on purpose: Windows/WinNAT reserves the range
+      # 9090-9189 (`netsh interface ipv4 show excludedportrange protocol=tcp`), so Docker
+      # cannot bind 9092 on that OS. Container-internal listeners stay on 9092; only the
+      # host mapping and the advertised PLAINTEXT_HOST listener use this port so host
+      # clients reconnect to a reachable address. Must match KAFKA_BROKERS in .env.
+      - '${KAFKA_HOST_PORT:-19092}:9092'
     environment:
       # KRaft mode settings
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://127.0.0.1:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://127.0.0.1:${KAFKA_HOST_PORT:-19092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
@@ -61,11 +78,20 @@ services:
     volumes:
       - kafka_data:/var/lib/kafka/data
     healthcheck:
-      test: [ 'CMD-SHELL', '/opt/kafka/bin/kafka-cluster.sh cluster-id --bootstrap-server localhost:9092 || exit 1' ]
-      interval: 10s
-      timeout: 5s
+      # Probe the INTERNAL listener (kafka:29092), never the host listener. Bootstrapping
+      # localhost:9092 makes the broker hand back the advertised PLAINTEXT_HOST address
+      # (127.0.0.1:${KAFKA_HOST_PORT}), which only exists on the host — so an in-container
+      # probe can never follow it and the check hangs. kafka:29092 is reachable in-container
+      # regardless of host port mapping. timeout covers the per-run JVM cold start (~3s).
+      test:
+        [
+          'CMD-SHELL',
+          '/opt/kafka/bin/kafka-cluster.sh cluster-id --bootstrap-server kafka:29092 || exit 1',
+        ]
+      interval: 15s
+      timeout: 10s
       retries: 5
-      start_period: 15s
+      start_period: 30s
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -87,14 +113,14 @@ services:
       context: ./deploy/suprema-gateway
     container_name: attendance-suprema-gateway
     restart: unless-stopped
-    profiles: [ 'suprema' ]
+    profiles: ['suprema']
     ports:
       - '14000:4000' # gRPC for the collector (host 14000 -> container 4000; API already uses host 4000)
     volumes:
       - ./deploy/suprema-gateway/cert:/app/cert # ca.crt is generated here on first run
       - ./deploy/suprema-gateway/logs:/app/logs
     healthcheck:
-      test: [ 'CMD-SHELL', 'test -f /app/cert/ca.crt || exit 1' ]
+      test: ['CMD-SHELL', 'test -f /app/cert/ca.crt || exit 1']
       interval: 10s
       timeout: 3s
       retries: 10

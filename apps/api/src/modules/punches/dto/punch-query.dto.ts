@@ -19,6 +19,15 @@ export class PunchQueryDto {
   @ApiPropertyOptional({ description: 'Search term for employee name, ID, or fingerprint' })
   search?: string;
 
+  @ApiPropertyOptional({ example: 'HIKVISION', description: 'Filter by vendor' })
+  vendor?: string;
+
+  @ApiPropertyOptional({ example: 'IN', description: 'Filter by punch type' })
+  punchType?: string;
+
+  @ApiPropertyOptional({ example: 'MANUAL', description: 'Filter by sync mode' })
+  syncMode?: 'AUTOMATIC' | 'MANUAL';
+
   @ApiPropertyOptional({ example: 50, description: 'Max items to return' })
   limit?: number;
 

@@ -33,7 +33,7 @@ export function StatTile({
             className={cn(
               'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold',
               deltaType === 'negative'
-                ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                ? 'bg-danger-500/10 text-danger-600 dark:text-danger-400'
                 : deltaType === 'neutral'
                   ? 'bg-muted text-muted-foreground'
                   : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',

@@ -1,3 +1,4 @@
+import { clientIpOf } from '../../common/proxy-context.js';
 import {
   Injectable,
   CanActivate,
@@ -38,8 +39,12 @@ export class RateLimitGuard implements CanActivate {
     ]);
     if (!opts) return true;
 
-    const req = context.switchToHttp().getRequest<{ ip?: string; url?: string }>();
-    const ip = req.ip || 'unknown';
+    const req = context
+      .switchToHttp()
+      .getRequest<{ ip?: string; url?: string; headers?: Record<string, string | string[] | undefined> }>();
+    // Per browser, not per proxy: behind the dashboard proxy every request has
+    // the proxy's socket IP, so use the verified client IP it signs for us.
+    const ip = clientIpOf(req) || 'unknown';
     const key = `${ip}:${context.getClass().name}.${context.getHandler().name}`;
     const now = Date.now();
     const windowStart = now - opts.windowMs;
@@ -47,7 +52,10 @@ export class RateLimitGuard implements CanActivate {
     const recent = (this.hits.get(key) ?? []).filter((t) => t > windowStart);
     if (recent.length >= opts.limit) {
       throw new HttpException(
-        'Too many requests — please wait a moment and try again.',
+        {
+          message: 'Too many requests — please wait a moment and try again.',
+          error: 'TOO_MANY_REQUESTS',
+        },
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }

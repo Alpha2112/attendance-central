@@ -26,6 +26,16 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { copyText } from '@/lib/clipboard';
+import { classifyHost } from '@/lib/host';
+import { useEntitlements, SUSPENDED_LOCK_TITLE } from '@/lib/entitlements';
+import {
+  AdminOverrideNotice,
+  FeatureLock,
+  RestrictionNotice,
+  restrictionFromError,
+  useFeatureAccess,
+} from '@/components/feature-gate';
+import { useAuth } from '@/lib/auth';
 import {
   Table,
   TableBody,
@@ -65,6 +75,9 @@ export interface PunchRecord {
   fingerprint: string;
 }
 
+/** Mirrors the API's export safety cap (MAX_EXPORT_ROWS). */
+const MAX_EXPORT_ROWS = 50_000;
+
 export default function PunchesPage() {
   const [punches, setPunches] = useState<PunchRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -81,6 +94,39 @@ export default function PunchesPage() {
   const [isPurgeModalOpen, setIsPurgeModalOpen] = useState(false);
   const [isPurging, setIsPurging] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deleteFor, setDeleteFor] = useState<PunchRecord | null>(null);
+  const [purgeConfirmText, setPurgeConfirmText] = useState('');
+  const [exporting, setExporting] = useState(false);
+
+  // Plan state: viewing always works; export needs the `export` feature and
+  // destructive actions need an unexpired plan (the backend enforces both).
+  const {
+    isActive,
+    isSuspended,
+    isPlatform,
+    loaded: entLoaded,
+    refresh: refreshEntitlements,
+  } = useEntitlements();
+  const expired = entLoaded && !isActive;
+  const writeLocked = expired && !isPlatform;
+  const expiredReason = isSuspended
+    ? `${SUSPENDED_LOCK_TITLE}.`
+    : 'Your subscription has expired — renew to make this change.';
+  const exportAccess = useFeatureAccess('export');
+  const recoveryAccess = useFeatureAccess('punch_log_recovery');
+  const { can } = useAuth();
+  // Purge confirmation phrase: the workspace subdomain when on one, else PURGE.
+  const [purgePhrase, setPurgePhrase] = useState('PURGE');
+  useEffect(() => {
+    setPurgePhrase(classifyHost(window.location.host).subdomain || 'PURGE');
+  }, []);
+
+  /** The server's message for a failed call; refreshes plan state on a plan 403. */
+  const failureMessage = async (res: Response, fallback: string): Promise<string> => {
+    const body = await res.json().catch(() => ({}));
+    if (restrictionFromError(body)) void refreshEntitlements();
+    return body?.error?.message || body?.message || fallback;
+  };
 
   // Pagination state (keyset)
   const [nextCursor, setNextCursor] = useState<{ punchTimeUtc: string; id: number } | undefined>(
@@ -90,14 +136,23 @@ export default function PunchesPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const PAGE_SIZE = 50;
 
+  /** Server-side filters shared by the list and the CSV export. */
+  const filterParams = useCallback(() => {
+    const params = new URLSearchParams();
+    if (searchTerm) params.set('search', searchTerm);
+    if (selectedVendor !== 'ALL') params.set('vendor', selectedVendor);
+    if (selectedPunchType !== 'ALL') params.set('punchType', selectedPunchType);
+    if (selectedSyncMode !== 'ALL') params.set('syncMode', selectedSyncMode);
+    return params;
+  }, [searchTerm, selectedVendor, selectedPunchType, selectedSyncMode]);
+
   const fetchPunches = useCallback(
     async (cursor?: { punchTimeUtc: string; id: number }) => {
       const append = !!cursor;
       if (append) setLoadingMore(true);
       else setLoading(true);
       try {
-        const params = new URLSearchParams();
-        if (searchTerm) params.set('search', searchTerm);
+        const params = filterParams();
         if (cursor) {
           params.set('cursorTime', cursor.punchTimeUtc);
           params.set('cursorId', String(cursor.id));
@@ -120,7 +175,7 @@ export default function PunchesPage() {
         else setLoading(false);
       }
     },
-    [searchTerm],
+    [filterParams],
   );
 
   const loadMore = () => {
@@ -168,24 +223,30 @@ export default function PunchesPage() {
     fetchPunches();
   };
 
+  const closePurge = () => {
+    setIsPurgeModalOpen(false);
+    setPurgeConfirmText('');
+  };
+
   const handlePurgeAll = async () => {
     setIsPurging(true);
     try {
-      const res = await fetch('/api/punches/purge', { method: 'POST' });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setPunches([]);
-        setIsPurgeModalOpen(false);
-        showBanner(
-          '🗑 All punch logs purged. Terminal checkpoint reset so you can test fresh punches!',
-          'info',
-        );
-        fetchPunches();
-      } else {
-        showBanner(`❌ Failed to purge logs: ${data.message || 'Unknown error'}`, 'error');
-      }
-    } catch {
-      showBanner('❌ Network error while purging logs.', 'error');
+      const res = await fetch('/api/punches/purge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      });
+      if (!res.ok) throw new Error(await failureMessage(res, 'Purge failed.'));
+      const data = await res.json().catch(() => ({}));
+      setPunches([]);
+      closePurge();
+      showBanner(
+        `🗑 Purged ${data?.deleted?.attendanceLogs ?? 0} punch log(s) from this workspace. Webhooks still queued were kept.`,
+        'info',
+      );
+      fetchPunches();
+    } catch (err) {
+      showBanner(`❌ ${err instanceof Error ? err.message : 'Purge failed.'}`, 'error');
     } finally {
       setIsPurging(false);
     }
@@ -195,34 +256,15 @@ export default function PunchesPage() {
     setDeletingId(id);
     try {
       const res = await fetch(`/api/punches/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setPunches((prev) => prev.filter((p) => p.id !== id));
-        setTotal((t) => Math.max(0, t - 1));
-        showBanner(`✔ Punch log #${id} deleted from database.`, 'success');
-      } else {
-        showBanner(`❌ Failed to delete punch log #${id}.`, 'error');
-      }
-    } catch {
-      showBanner(`❌ Network error deleting punch log #${id}.`, 'error');
+      if (!res.ok) throw new Error(await failureMessage(res, `Failed to delete punch log #${id}.`));
+      setPunches((prev) => prev.filter((p) => p.id !== id));
+      setTotal((t) => Math.max(0, t - 1));
+      setDeleteFor(null);
+      showBanner(`✔ Punch log #${id} deleted.`, 'success');
+    } catch (err) {
+      showBanner(`❌ ${err instanceof Error ? err.message : 'Delete failed.'}`, 'error');
     } finally {
       setDeletingId(null);
-    }
-  };
-
-  const handleReemitToKafka = async (p: PunchRecord) => {
-    try {
-      const res = await fetch(`/api/punches/${p.id}/reemit`, { method: 'POST' });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        showBanner(
-          `⚡ Punch #${p.id} re-emitted to Kafka topic [attendance.normalized.v1]!`,
-          'success',
-        );
-      } else {
-        showBanner(`❌ Failed to re-emit punch #${p.id}.`, 'error');
-      }
-    } catch {
-      showBanner(`❌ Network error re-emitting punch #${p.id}.`, 'error');
     }
   };
 
@@ -233,51 +275,34 @@ export default function PunchesPage() {
     setTimeout(() => setCopiedFingerprint(false), 2000);
   };
 
-  const exportCSV = () => {
-    const headers = [
-      'ID',
-      'Event Date',
-      'Employee ID',
-      'Employee Name',
-      'Department',
-      'Device Code',
-      'Vendor',
-      'Punch Type',
-      'Verification Mode',
-      'Punch Time Local',
-      'Punch Time UTC',
-      'Source',
-      'Sync Mode',
-      'SHA256 Fingerprint',
-    ];
-
-    const rows = punches.map((p) => [
-      p.id,
-      p.eventDate,
-      p.employeeId,
-      `"${p.employeeName}"`,
-      `"${p.department}"`,
-      p.deviceCode,
-      p.vendor,
-      p.punchType,
-      p.verificationType,
-      `"${p.punchTime}"`,
-      p.punchTimeUtc,
-      p.source,
-      p.syncMode === 'MANUAL' ? 'Manual' : 'Automatic',
-      p.fingerprint,
-    ]);
-
-    const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `attendance_logs_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showBanner('📥 Exported attendance logs to CSV.', 'info');
+  /** Server-side export of every punch matching the current search (not just this page). */
+  const exportCSV = async () => {
+    setExporting(true);
+    try {
+      const res = await fetch(`/api/punches/export?${filterParams().toString()}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(await failureMessage(res, 'Export failed.'));
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `attendance_logs_${new Date().toISOString().slice(0, 10)}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      showBanner(
+        total > MAX_EXPORT_ROWS
+          ? `📥 Exported the newest ${MAX_EXPORT_ROWS.toLocaleString()} of ${total.toLocaleString()} matching punches — narrow the search to export the rest.`
+          : '📥 Exported matching attendance logs to CSV.',
+        'info',
+      );
+    } catch (err) {
+      showBanner(`❌ ${err instanceof Error ? err.message : 'Export failed.'}`, 'error');
+    } finally {
+      setExporting(false);
+    }
   };
 
   const filteredPunches = punches.filter((p) => {
@@ -324,7 +349,9 @@ export default function PunchesPage() {
               variant="destructive"
               size="sm"
               onClick={() => setIsPurgeModalOpen(true)}
-              className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/30 font-medium"
+              disabled={writeLocked}
+              title={writeLocked ? expiredReason : undefined}
+              className="bg-danger-500/10 hover:bg-danger-500/20 text-danger-600 dark:text-danger-400 border border-danger-500/30 font-medium"
             >
               <Trash2 className="h-4 w-4 mr-1.5" />
               Clear All Logs
@@ -346,23 +373,45 @@ export default function PunchesPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={exportCSV}
-              disabled={punches.length === 0}
+              onClick={() => void exportCSV()}
+              disabled={punches.length === 0 || exporting || exportAccess.restricted}
+              title={exportAccess.restricted ? exportAccess.reason : undefined}
               className="border-border bg-card hover:bg-muted font-medium"
             >
               <Download className="h-4 w-4 mr-1.5" />
-              Export CSV
+              {exporting ? 'Exporting…' : 'Export CSV'}
             </Button>
+            {exportAccess.restricted && <FeatureLock feature="export" />}
           </Can>
         </div>
       </div>
+
+      {/* Plan state: punch history always stays viewable. */}
+      {expired && !isPlatform && (
+        <RestrictionNotice
+          kind="expired"
+          message="Your subscription has expired. Punch history stays available to view; renew to export, delete or purge logs."
+        />
+      )}
+      {expired && isPlatform && (
+        <p className="rounded-lg border border-violet-500/40 bg-violet-500/10 px-3.5 py-2.5 text-xs text-violet-700 dark:text-violet-300">
+          {isSuspended
+            ? 'This workspace is suspended.'
+            : 'This workspace’s subscription has expired.'}{' '}
+          As a platform admin you can still act here — every such action is recorded in the audit
+          log.
+        </p>
+      )}
+      {!expired && exportAccess.override && exportAccess.blockedBy && (
+        <AdminOverrideNotice feature="export" reason={exportAccess.blockedBy} />
+      )}
 
       {/* Notification Banner */}
       {bannerFeedback && (
         <div
           className={`p-3.5 rounded-lg border text-sm flex items-center justify-between animate-in slide-in-from-top-2 ${
             bannerFeedback.type === 'error'
-              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              ? 'bg-danger-500/10 border-danger-500/30 text-danger-300'
               : bannerFeedback.type === 'info'
                 ? 'bg-purple-500/10 border-purple-500/30 text-purple-300'
                 : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
@@ -370,7 +419,7 @@ export default function PunchesPage() {
         >
           <div className="flex items-center gap-2">
             {bannerFeedback.type === 'error' ? (
-              <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+              <AlertTriangle className="h-4 w-4 text-danger-400 shrink-0" />
             ) : bannerFeedback.type === 'info' ? (
               <Radio className="h-4 w-4 text-purple-400 shrink-0" />
             ) : (
@@ -657,27 +706,39 @@ export default function PunchesPage() {
                             </Link>
                           </DropdownMenuItem>
 
-                          {/* Re-emit to Kafka */}
-                          <DropdownMenuItem
-                            onClick={() => handleReemitToKafka(p)}
-                            title="Re-publish this exact punch onto the Kafka event backbone (topic attendance.normalized.v1) so downstream consumers can re-process it. Idempotent — the SHA-256 fingerprint is preserved, so replays never create duplicates."
-                            className="text-xs cursor-pointer focus:bg-amber-500/10 focus:text-amber-400"
-                          >
-                            <Zap className="h-3.5 w-3.5 mr-2 text-amber-400" />
-                            Re-emit to Kafka Backbone
-                          </DropdownMenuItem>
+                          {/* Resend webhook → Punch Log Recovery (choose the receiver there) */}
+                          {can('deliveries.recover') && (
+                            <DropdownMenuItem
+                              asChild
+                              disabled={recoveryAccess.restricted}
+                              title={
+                                recoveryAccess.restricted
+                                  ? recoveryAccess.reason
+                                  : 'Open this punch in Punch Log Recovery to resend its webhook.'
+                              }
+                              className="text-xs cursor-pointer focus:bg-muted"
+                            >
+                              <Link href={`/recovery?search=${encodeURIComponent(p.fingerprint)}`}>
+                                <Zap className="h-3.5 w-3.5 mr-2 text-amber-400" />
+                                Resend webhook…
+                              </Link>
+                            </DropdownMenuItem>
+                          )}
 
-                          <DropdownMenuSeparator className="bg-border/40" />
-
-                          {/* Delete Punch Log */}
-                          <DropdownMenuItem
-                            onClick={() => handleDeletePunch(p.id)}
-                            disabled={deletingId === p.id}
-                            className="text-xs cursor-pointer text-rose-400 focus:bg-rose-500/10 focus:text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5 mr-2 text-rose-400" />
-                            {deletingId === p.id ? 'Deleting...' : 'Delete Punch Record'}
-                          </DropdownMenuItem>
+                          {can('punches.delete') && (
+                            <>
+                              <DropdownMenuSeparator className="bg-border/40" />
+                              <DropdownMenuItem
+                                onClick={() => setDeleteFor(p)}
+                                disabled={deletingId === p.id || writeLocked}
+                                title={writeLocked ? expiredReason : undefined}
+                                className="text-xs cursor-pointer text-danger-600 dark:text-danger-400 focus:bg-danger-500/10 focus:text-danger-600 dark:focus:text-danger-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 mr-2 text-danger-400" />
+                                {deletingId === p.id ? 'Deleting...' : 'Delete Punch Record…'}
+                              </DropdownMenuItem>
+                            </>
+                          )}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </TableCell>
@@ -843,16 +904,22 @@ export default function PunchesPage() {
             </div>
 
             <div className="border-t border-border/60 bg-muted/20 p-3 flex justify-end gap-2 shrink-0">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => handleReemitToKafka(selectedPunch)}
-                title="Re-publish this punch onto the Kafka event backbone (topic attendance.normalized.v1) so downstream consumers can re-process it. Idempotent — the SHA-256 fingerprint is preserved, so replays never create duplicates."
-                className="text-xs text-amber-400 border-amber-500/30 hover:bg-amber-500/10"
-              >
-                <Zap className="h-3.5 w-3.5 mr-1" />
-                Replay to Kafka
-              </Button>
+              {can('deliveries.recover') && !recoveryAccess.restricted && (
+                <Button
+                  asChild
+                  variant="outline"
+                  size="sm"
+                  className="text-xs text-amber-400 border-amber-500/30 hover:bg-amber-500/10"
+                >
+                  <Link
+                    href={`/recovery?search=${encodeURIComponent(selectedPunch.fingerprint)}`}
+                    title="Open this punch in Punch Log Recovery to resend its webhook."
+                  >
+                    <Zap className="h-3.5 w-3.5 mr-1" />
+                    Resend webhook…
+                  </Link>
+                </Button>
+              )}
               <Button
                 variant="default"
                 size="sm"
@@ -881,8 +948,8 @@ export default function PunchesPage() {
             className="relative h-full w-full max-w-md bg-card border-l border-border shadow-2xl flex flex-col animate-in slide-in-from-right-[100%] duration-300 ease-out"
           >
             <div className="p-4 border-b border-border/60 flex items-center justify-between bg-muted/20 shrink-0">
-              <div className="flex items-center gap-3 text-rose-400">
-                <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/20">
+              <div className="flex items-center gap-3 text-danger-400">
+                <div className="p-2 rounded-lg bg-danger-500/10 border border-danger-500/20">
                   <Trash2 className="h-5 w-5" />
                 </div>
                 <h3 className="font-bold text-foreground text-sm">Clear All Punch Logs</h3>
@@ -897,21 +964,28 @@ export default function PunchesPage() {
             </div>
             <div className="flex-1 overflow-y-auto p-4">
               <p className="text-xs text-muted-foreground leading-relaxed">
-                This will purge all stored punch records from partitioned MySQL tables (
+                This permanently deletes every punch log in <strong>this workspace</strong> (
                 <code className="text-foreground">attendance_logs</code> and{' '}
-                <code className="text-foreground">raw_punch_logs</code>) and reset the terminal
-                checkpoint.
-                <br />
-                <br />
-                This gives you a completely clean slate to test fresh punches on your real Hikvision
-                device.
+                <code className="text-foreground">raw_punch_logs</code>) together with their
+                delivery history. It cannot be undone. Webhooks still queued for delivery are kept
+                and will still be sent. Other workspaces are not affected.
               </p>
+              <label className="mt-4 block text-xs text-muted-foreground">
+                Type <code className="text-foreground font-semibold">{purgePhrase}</code> to confirm
+                <Input
+                  value={purgeConfirmText}
+                  onChange={(e) => setPurgeConfirmText(e.target.value)}
+                  className="mt-1.5 h-8 text-xs"
+                  autoComplete="off"
+                  disabled={isPurging}
+                />
+              </label>
             </div>
             <div className="border-t border-border/60 bg-muted/20 p-3 flex items-center justify-end gap-2 shrink-0">
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setIsPurgeModalOpen(false)}
+                onClick={closePurge}
                 disabled={isPurging}
                 className="text-xs"
               >
@@ -921,10 +995,52 @@ export default function PunchesPage() {
                 variant="destructive"
                 size="sm"
                 onClick={handlePurgeAll}
-                disabled={isPurging}
+                disabled={isPurging || purgeConfirmText.trim() !== purgePhrase || writeLocked}
                 className="text-xs font-semibold"
               >
-                {isPurging ? 'Purging...' : 'Yes, Purge All Logs'}
+                {isPurging ? 'Purging...' : 'Purge workspace logs'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete one punch — confirmation */}
+      {deleteFor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="absolute inset-0 bg-black/50"
+            onClick={() => deletingId === null && setDeleteFor(null)}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="relative w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-xl"
+          >
+            <h2 className="text-sm font-semibold text-foreground">Delete punch #{deleteFor.id}?</h2>
+            <p className="mt-1.5 text-xs text-muted-foreground">
+              {deleteFor.employeeName} · {deleteFor.punchType} · {deleteFor.punchTime}. This
+              permanently deletes the record and cannot be undone. A webhook still queued for it is
+              kept and will still be sent.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-xs"
+                onClick={() => setDeleteFor(null)}
+                disabled={deletingId !== null}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                className="text-xs font-semibold"
+                onClick={() => void handleDeletePunch(deleteFor.id)}
+                disabled={deletingId !== null || writeLocked}
+              >
+                {deletingId === deleteFor.id ? 'Deleting…' : 'Delete'}
               </Button>
             </div>
           </div>

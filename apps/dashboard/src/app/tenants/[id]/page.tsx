@@ -173,7 +173,7 @@ export default function TenantDetailPage() {
               <Button
                 size="sm"
                 variant="outline"
-                className="text-rose-600 border-rose-500/30"
+                className="text-danger-600 border-danger-500/30"
                 onClick={() => setAction('reject')}
               >
                 Reject
@@ -487,12 +487,12 @@ export default function TenantDetailPage() {
 
       {toast && (
         <div
-          className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' : 'bg-rose-950/90 border-rose-500/50 text-rose-200'}`}
+          className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' : 'bg-danger-950/90 border-danger-500/50 text-danger-200'}`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400" />
           ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400" />
+            <AlertCircle className="h-4 w-4 text-danger-400" />
           )}
           {toast.text}
         </div>
@@ -598,7 +598,7 @@ function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
     ACTIVE: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
     PENDING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
-    SUSPENDED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    SUSPENDED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
     ARCHIVED: 'bg-muted text-muted-foreground border-border',
   };
   return (
@@ -612,7 +612,7 @@ function VerifyBadge({ status, method }: { status: string; method: string | null
     VERIFIED: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
     PENDING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
     UNVERIFIED: 'bg-muted text-muted-foreground border-border',
-    REJECTED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    REJECTED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
   };
   return (
     <Badge variant="outline" className={`text-[10px] ${map[status] ?? ''}`}>
@@ -772,7 +772,7 @@ function SubscriptionTab({
                 {c.status === 'ACTIVE' && (
                   <Can perm="tenants.provision">
                     <button
-                      className="text-rose-500 hover:underline"
+                      className="text-danger-500 hover:underline"
                       onClick={async () => {
                         try {
                           const res = await fetch(`/api/activation-codes/${c.id}/revoke`, {
@@ -1092,13 +1092,13 @@ function UsageBar({
     <div className="py-1">
       <div className="flex justify-between text-[11px] mb-0.5">
         <span className="text-muted-foreground">{label}</span>
-        <span className={over ? 'text-rose-500 font-semibold' : 'text-foreground'}>
+        <span className={over ? 'text-danger-500 font-semibold' : 'text-foreground'}>
           {used} / {max == null ? '∞' : max}
         </span>
       </div>
       <div className="h-1.5 rounded-full bg-muted overflow-hidden">
         <div
-          className={`h-full ${over ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
+          className={`h-full ${over ? 'bg-danger-500' : pct >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
           style={{ width: `${max == null ? 0 : pct}%` }}
         />
       </div>
@@ -1654,7 +1654,7 @@ function SubdomainDrawer({
                 </span>
               )}
               {check.status === 'bad' && (
-                <span className="flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                <span className="flex items-center gap-1 text-danger-600 dark:text-danger-400">
                   <X className="h-3 w-3" /> {check.reason}
                 </span>
               )}
@@ -1846,7 +1846,7 @@ function CustomDomainDrawer({
               )}
 
               {status === 'FAILED' && (
-                <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                <p className="text-[11px] text-danger-600 dark:text-danger-400">
                   The TXT record wasn&rsquo;t found. DNS can take a while to propagate — try again
                   shortly.
                 </p>
@@ -1865,7 +1865,7 @@ function CustomDomainDrawer({
             <Button
               size="sm"
               variant="outline"
-              className="mr-auto text-rose-600"
+              className="mr-auto text-danger-600"
               onClick={() => void remove()}
               disabled={busy}
             >

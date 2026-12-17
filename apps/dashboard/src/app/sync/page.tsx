@@ -23,6 +23,13 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
+import {
+  FeatureGate,
+  RestrictionNotice,
+  restrictionFromError,
+  type Restriction,
+} from '@/components/feature-gate';
+import { useAuth } from '@/lib/auth';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -63,6 +70,7 @@ interface SyncCandidate {
   deviceRecordId: string;
   punchTimeUtc: string;
   punchTimeLocal: string;
+  punchTimeTerminal?: string;
   eventDate: string;
   punchType: string;
   verificationType: string;
@@ -203,6 +211,12 @@ function downloadCsv(filename: string, content: string): void {
 
 export default function ManualSyncPage() {
   const router = useRouter();
+  const { can } = useAuth();
+  // Terminals are listed via /api/devices, which needs devices.view.
+  const canListDevices = can('devices.view');
+  // A subscription restriction decoded from an API 403 (shown as a proper
+  // notice with an upgrade/renew action instead of a raw error string).
+  const [restriction, setRestriction] = useState<Restriction | null>(null);
   const [view, setView] = useState<'wizard' | 'history'>('wizard');
   const [step, setStep] = useState<Step>('configure');
   const [devices, setDevices] = useState<DeviceOption[]>([]);
@@ -233,6 +247,7 @@ export default function ManualSyncPage() {
   };
 
   useEffect(() => {
+    if (!canListDevices) return; // would 403 — the configure step explains instead
     (async () => {
       try {
         const res = await fetch('/api/devices', { cache: 'no-store' });
@@ -247,7 +262,7 @@ export default function ManualSyncPage() {
         /* non-fatal */
       }
     })();
-  }, []);
+  }, [canListDevices]);
 
   const fetchJobs = useCallback(async () => {
     setJobsLoading(true);
@@ -292,6 +307,7 @@ export default function ManualSyncPage() {
       return;
     }
     setError(null);
+    setRestriction(null);
     setStep('fetching');
     try {
       const res = await fetch('/api/punches/sync/fetch', {
@@ -301,7 +317,9 @@ export default function ManualSyncPage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data?.error?.message || data?.message || 'Fetch failed');
+        const r = restrictionFromError(data);
+        if (r) setRestriction(r);
+        else setError(data?.error?.message || data?.message || 'Fetch failed');
         setStep('configure');
         return;
       }
@@ -357,6 +375,7 @@ export default function ManualSyncPage() {
       .map((c) => ({
         vendorUserId: c.vendorUserId,
         punchTimeUtc: c.punchTimeUtc,
+        punchTimeTerminal: c.punchTimeTerminal || undefined,
         punchType: c.punchType,
         verificationType: c.verificationType,
         deviceRecordId: c.deviceRecordId,
@@ -368,6 +387,7 @@ export default function ManualSyncPage() {
       return;
     }
     setError(null);
+    setRestriction(null);
     setStep('committing');
     try {
       const res = await fetch('/api/punches/sync/commit', {
@@ -377,7 +397,9 @@ export default function ManualSyncPage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data?.error?.message || data?.message || 'Commit failed');
+        const r = restrictionFromError(data);
+        if (r) setRestriction(r);
+        else setError(data?.error?.message || data?.message || 'Commit failed');
         setStep('review');
         return;
       }
@@ -415,6 +437,7 @@ export default function ManualSyncPage() {
     setSearch('');
     setLevelFilter('all');
     setError(null);
+    setRestriction(null);
   };
 
   // ----------------------------- Render -----------------------------
@@ -425,13 +448,13 @@ export default function ManualSyncPage() {
           className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${
             toast.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              : 'bg-danger-950/90 border-danger-500/50 text-danger-200'
           }`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           ) : (
-            <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+            <AlertTriangle className="h-4 w-4 text-danger-400 shrink-0" />
           )}
           {toast.text}
         </div>
@@ -480,12 +503,22 @@ export default function ManualSyncPage() {
         </button>
       </div>
 
+      {/* The wizard needs the manual_sync entitlement (and an active
+          subscription). Sync History below stays readable on every plan. */}
       {view === 'wizard' && (
-        <>
+        <FeatureGate feature="manual_sync">
           <Stepper current={step} />
 
+          {restriction && (
+            <RestrictionNotice
+              kind={restriction.kind}
+              feature={restriction.feature}
+              message={restriction.message}
+            />
+          )}
+
           {error && (
-            <div className="p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 text-xs flex items-center gap-2">
+            <div className="p-3 rounded-lg border border-danger-500/40 bg-danger-500/10 text-danger-600 dark:text-danger-300 text-xs flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" /> {error}
             </div>
           )}
@@ -518,7 +551,9 @@ export default function ManualSyncPage() {
                         className="w-full h-10 pl-3 pr-9 rounded-lg border border-input bg-background text-sm appearance-none focus:outline-none focus:ring-2 focus:ring-primary/30"
                       >
                         {devices.length === 0 ? (
-                          <option value="">No devices registered</option>
+                          <option value="">
+                            {canListDevices ? 'No devices registered' : 'Terminal list unavailable'}
+                          </option>
                         ) : (
                           devices.map((d) => (
                             <option key={d.id} value={d.id}>
@@ -529,6 +564,14 @@ export default function ManualSyncPage() {
                       </select>
                       <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                     </div>
+
+                    {!canListDevices && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400" role="note">
+                        You don’t have the required permissions to list terminals (
+                        <code className="font-mono">devices.view</code>). Ask your Tenant Admin to
+                        grant it.
+                      </p>
+                    )}
 
                     {selectedDevice && (
                       <div className="rounded-xl border border-border bg-muted/20 p-3.5 flex items-center gap-3">
@@ -1026,7 +1069,7 @@ export default function ManualSyncPage() {
               </div>
             </>
           )}
-        </>
+        </FeatureGate>
       )}
 
       {view === 'history' && (
@@ -1092,7 +1135,7 @@ function SummaryTile({
   const toneCls = {
     good: 'text-emerald-600 dark:text-emerald-400',
     warn: 'text-amber-600 dark:text-amber-400',
-    bad: 'text-rose-600 dark:text-rose-400',
+    bad: 'text-danger-600 dark:text-danger-400',
     neutral: 'text-foreground',
   }[tone];
   return (
@@ -1116,7 +1159,7 @@ function LevelBadge({ candidate }: { candidate: SyncCandidate }) {
       <Badge
         variant="outline"
         title={title}
-        className="text-[10px] bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30 gap-1"
+        className="text-[10px] bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30 gap-1"
       >
         <XCircle className="h-3 w-3" /> Error
       </Badge>
@@ -1168,7 +1211,7 @@ function JobStatusBadge({ status }: { status: string }) {
     FETCHED: 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30',
     RUNNING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
     QUEUED: 'bg-muted text-muted-foreground border-border',
-    FAILED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    FAILED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
   };
   return (
     <Badge variant="outline" className={`text-[10px] font-semibold ${map[status] ?? map.QUEUED}`}>
@@ -1312,7 +1355,7 @@ function HistorySection({
                               {j.errorMessage && (
                                 <div className="col-span-2 sm:col-span-4">
                                   <div className="text-muted-foreground mb-0.5">Error</div>
-                                  <div className="font-mono text-rose-600 dark:text-rose-400 break-all">
+                                  <div className="font-mono text-danger-600 dark:text-danger-400 break-all">
                                     {j.errorMessage}
                                   </div>
                                 </div>
@@ -1360,7 +1403,7 @@ function ResultBadge({ status }: { status: CommitRowResult['status'] }) {
       label: 'Skipped',
     },
     failed: {
-      cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+      cls: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
       icon: XCircle,
       label: 'Failed',
     },

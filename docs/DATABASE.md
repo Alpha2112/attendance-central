@@ -376,3 +376,11 @@ Production database requirements:
 - encrypted backup storage;
 - restore drills;
 - documented RPO/RTO targets.
+
+## 8. Integration-Test Database
+
+Write-heavy integration tests (`packages/database/src/__tests__/repositories.spec.ts`: migrations, seed, outbox rows…) run **only** against a dedicated database — `TEST_DB_DATABASE`, default `attendance_test` — never `attendance_db`. A live API/dispatcher may be polling the app database, and test rows there could be delivered to real receivers.
+
+- One-time local setup: `pnpm db:test:setup` (creates `attendance_test` in the Docker MySQL and grants `attendance_user`; idempotent, never drops). Fresh Docker volumes get it automatically from `infra/mysql/init/01-test-database.sql`.
+- Guard: the name must end in `_test` and differ from `DB_DATABASE`, otherwise the suite refuses to run.
+- If the test database isn't reachable (e.g. CI without MySQL) the suite is **skipped** with a warning — it never falls back to another database.

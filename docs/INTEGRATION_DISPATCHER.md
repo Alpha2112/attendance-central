@@ -89,7 +89,26 @@ function verifyAttendanceWebhook(req, secret) {
 
 ---
 
-## 4. Operational CLI Commands
+## 4. Integration Activation (nothing goes live unverified)
+
+An integration only receives live deliveries when `status = 'ACTIVE'`, and it can only get there after the receiver has **accepted a signed test delivery**:
+
+| Action                                                               | Rule                                                                                                                                                                                                                                                     |
+| :------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/integrations`                                          | Always created non-live (`status` defaults to `PENDING`; `status: 'ACTIVE'` → 400).                                                                                                                                                                      |
+| `POST /api/v1/integrations/:id/test`                                 | Sends a signed sample event and records it in `delivery_attempts`.                                                                                                                                                                                       |
+| `POST /api/v1/integrations/:id/setup` `{ "to": "ACTIVE" }`           | Requires a `SUCCESS` attempt after the last setup step, key rotation and endpoint/signing-mode change.                                                                                                                                                   |
+| Re-enable (`DISABLED` → `ACTIVE`, or `PUT … { "status": "ACTIVE" }`) | Requires a `SUCCESS` attempt after the last key rotation (`signing_key_rotated_at`) and endpoint/signing-mode change (`delivery_config_changed_at`). Activating in the same request that changes the endpoint is rejected.                               |
+| Endpoint / signing-mode edit on a **live** integration               | The new target is probed first; on failure the edit is rejected and deliveries continue to the old endpoint. (A live integration is never paused for this — paused integrations have no subscribers, so new events would be finalized without delivery.) |
+| Key rotation                                                         | Delivery pauses (`PENDING`) until the receiver re-registers the key and re-verifies.                                                                                                                                                                     |
+
+**API client flow:** `POST /integrations` → register the signing key on the receiver → `POST /integrations/:id/test` (expect `success: true`) → `POST /integrations/:id/setup {"to":"ACTIVE"}`.
+
+Plan gating: all of the above (except stopping delivery — disable/revoke/delete) also require the tenant's subscription to include `webhooks`; an expired or downgraded tenant's events are held `PENDING` and delivered after renewal.
+
+---
+
+## 5. Operational CLI Commands
 
 | Command                                 | Description                                                                                                               |
 | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------ |
@@ -97,3 +116,5 @@ function verifyAttendanceWebhook(req, secret) {
 | `pnpm run outbox:process-once`          | Polls and dispatches a batch of pending outbox events to registered integration endpoints.                                |
 | `pnpm run integration:test-webhook`     | Sends a test signed webhook to verify endpoint reachability.                                                              |
 | `pnpm run integration:replay <eventId>` | Replays an outbox event by ID with full audit log trail.                                                                  |
+
+Every CLI mode exits `1` without doing anything if the database schema is behind this build (see _Schema version guard_ in DEPLOYMENT.md).

@@ -37,6 +37,8 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useEntitlements } from '@/lib/entitlements';
+import { FeatureGate, RestrictionNotice, restrictionFromError } from '@/components/feature-gate';
 
 // ----------------------------- Types & constants -----------------------------
 
@@ -259,7 +261,39 @@ const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 // ----------------------------- Component -----------------------------
 
+/**
+ * The CSV wizard is the paid `bulk_import` feature. Gated up front (also on an
+ * expired subscription) so a tenant without it sees the plan notice instead of
+ * walking through upload/mapping/validation only to be refused at import. A
+ * platform admin sees the wizard with an audited-override notice. The API
+ * enforces the same rule on both bulk endpoints.
+ */
 export default function BulkImportPage() {
+  const router = useRouter();
+  return (
+    <FeatureGate
+      feature="bulk_import"
+      fallback={
+        <div className="max-w-2xl mx-auto space-y-4 pt-6">
+          <Button variant="outline" size="sm" onClick={() => router.push('/mappings')}>
+            <ArrowLeft className="h-4 w-4 mr-1.5" /> Back to mappings
+          </Button>
+          <BulkImportRestriction />
+        </div>
+      }
+    >
+      <BulkImportWizard />
+    </FeatureGate>
+  );
+}
+
+/** Expired vs not-in-plan, as FeatureGate decides it. */
+function BulkImportRestriction() {
+  const { isActive } = useEntitlements();
+  return <RestrictionNotice kind={isActive ? 'feature' : 'expired'} feature="bulk_import" />;
+}
+
+function BulkImportWizard() {
   const router = useRouter();
   const [step, setStep] = useState<Step>('upload');
   const [devices, setDevices] = useState<DeviceOption[]>([]);
@@ -516,7 +550,13 @@ export default function BulkImportPage() {
         });
         if (!res.ok) {
           const e = await res.json().catch(() => ({}));
-          notify(e?.error?.message || e?.message || 'Validation failed', 'error');
+          notify(
+            restrictionFromError(e)?.message ||
+              e?.error?.message ||
+              e?.message ||
+              'Validation failed',
+            'error',
+          );
           return;
         }
         setValidation(await res.json());
@@ -646,7 +686,10 @@ export default function BulkImportPage() {
       });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
-        notify(e?.error?.message || e?.message || 'Import failed', 'error');
+        notify(
+          restrictionFromError(e)?.message || e?.error?.message || e?.message || 'Import failed',
+          'error',
+        );
         setStep('review');
         return;
       }
@@ -730,13 +773,13 @@ export default function BulkImportPage() {
           className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${
             toast.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              : 'bg-danger-950/90 border-danger-500/50 text-danger-200'
           }`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           ) : (
-            <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+            <AlertTriangle className="h-4 w-4 text-danger-400 shrink-0" />
           )}
           {toast.text}
         </div>
@@ -830,7 +873,7 @@ export default function BulkImportPage() {
                     <div className="w-40 shrink-0">
                       <div className="text-xs font-semibold text-foreground flex items-center gap-1">
                         {f.label}
-                        {f.required && <span className="text-rose-500">*</span>}
+                        {f.required && <span className="text-danger-500">*</span>}
                       </div>
                       {sample && (
                         <div className="text-[10px] text-muted-foreground truncate">
@@ -1123,7 +1166,7 @@ export default function BulkImportPage() {
                                         onChange={(e) => setRowOrg(r.rowId, e.target.value)}
                                         className={`h-7 px-1.5 rounded-md border border-input bg-background text-[11px] max-w-[170px] ${
                                           r.organizationRef && !sel
-                                            ? 'border-rose-500/60 text-rose-500'
+                                            ? 'border-danger-500/60 text-danger-500'
                                             : ''
                                         }`}
                                       >
@@ -1195,7 +1238,7 @@ export default function BulkImportPage() {
                                       termCount === 0
                                         ? 'text-muted-foreground italic'
                                         : r.unresolvedCodes.length
-                                          ? 'text-rose-500'
+                                          ? 'text-danger-500'
                                           : ''
                                     }
                                   >
@@ -1218,7 +1261,7 @@ export default function BulkImportPage() {
                               <button
                                 onClick={() => removeRow(r.rowId)}
                                 title="Remove row"
-                                className="p-1 rounded-md text-rose-500 hover:bg-rose-500/10"
+                                className="p-1 rounded-md text-danger-500 hover:bg-danger-500/10"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -1258,7 +1301,7 @@ export default function BulkImportPage() {
                                     ))}
                                   </div>
                                   {r.unresolvedCodes.length > 0 && (
-                                    <div className="text-[10px] text-rose-500">
+                                    <div className="text-[10px] text-danger-500">
                                       Unmatched CSV terminals: {r.unresolvedCodes.join(', ')} — tick
                                       the correct terminal(s) above (the unmatched ones will error).
                                     </div>
@@ -1544,7 +1587,7 @@ function TerminalMultiSelect({
                 >
                   {d.device_code}
                   <X
-                    className="h-2.5 w-2.5 cursor-pointer hover:text-rose-500"
+                    className="h-2.5 w-2.5 cursor-pointer hover:text-danger-500"
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggle(d.id);
@@ -1662,7 +1705,7 @@ function SummaryTile({
   const toneCls = {
     good: 'text-emerald-600 dark:text-emerald-400',
     warn: 'text-amber-600 dark:text-amber-400',
-    bad: 'text-rose-600 dark:text-rose-400',
+    bad: 'text-danger-600 dark:text-danger-400',
     neutral: 'text-foreground',
   }[tone];
   return (
@@ -1694,7 +1737,7 @@ function LevelBadge({
       <Badge
         variant="outline"
         title={title}
-        className="text-[10px] bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30 gap-1"
+        className="text-[10px] bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30 gap-1"
       >
         <XCircle className="h-3 w-3" /> Error
       </Badge>
@@ -1737,7 +1780,7 @@ function ResultBadge({ status }: { status: ImportRowResult['status'] }) {
       label: 'Skipped',
     },
     failed: {
-      cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+      cls: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
       icon: XCircle,
       label: 'Failed',
     },

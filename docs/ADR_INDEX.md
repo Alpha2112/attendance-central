@@ -10,3 +10,5 @@
 | **[ADR 006](file:///d:/Techive%20projects/att/docs/adr/006-monthly-range-partitioning.md)**      | Monthly Range Partitioning for High-Volume Attendance Logs     | Accepted | Database Optimization  |
 | **[ADR 007](file:///d:/Techive%20projects/att/docs/adr/007-zero-plaintext-secrets-and-hmac.md)** | Zero-Plaintext Secret Provider & HMAC Webhook Signatures       | Accepted | Security & Compliance  |
 | **[ADR 008](file:///d:/Techive%20projects/att/docs/adr/008-nextjs-shadcn-dashboard.md)**         | Next.js 15 App Router & shadcn/ui for Operations Control Plane | Accepted | Frontend Architecture  |
+| **[ADR 009](adr/009-realtime-webhook-dispatcher.md)**                                            | Real-time Webhook Dispatcher                                   | Accepted | Integration Engine     |
+| **[ADR 010](adr/010-outbox-dispatch-exclusivity.md)**                                            | Multi-Instance Outbox Dispatch Exclusivity                    | Accepted | Integration Engine     |

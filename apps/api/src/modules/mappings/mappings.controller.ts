@@ -22,6 +22,13 @@ import {
   type BulkValidateResult,
   type BulkImportResult,
 } from './dto/bulk-mapping.dto.js';
+import {
+  CreateMappingSchema,
+  UpdateMappingSchema,
+  BulkValidateSchema,
+  BulkImportSchema,
+} from './dto/mapping.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { UseGuards } from '@nestjs/common';
 import { type DeviceEmployeeMappingWithDevice } from '@attendance/database';
 import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
@@ -63,33 +70,39 @@ export class MappingsController {
   @ApiOperation({ summary: 'Create or update an employee identity mapping' })
   @ApiResponse({ status: 201, description: 'Created/Updated mapping entity' })
   public async createMapping(
-    @Body() dto: CreateMappingApiDto,
+    @Body(zodBody(CreateMappingSchema)) dto: CreateMappingApiDto,
     @CurrentTenant() tenant: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
     return this.mappingsService.create(dto, tenant);
   }
 
+  // Both bulk endpoints are the CSV wizard: they need the bulk-import
+  // permission (matching the dashboard) AND the `bulk_import` plan feature, so a
+  // tenant without it is refused up front rather than after validating a file.
+  // Single mappings (POST /mappings) stay core on every plan.
   @Post('bulk/validate')
-  @RequirePermissions('mappings.create')
+  @RequirePermissions('mappings.bulk_import')
+  @UseGuards(FeatureGuard)
+  @RequireFeature('bulk_import')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Validate a batch of employee mappings without writing' })
   @ApiResponse({ status: 200, description: 'Per-row validation and summary' })
   public async validateBulk(
-    @Body() dto: BulkValidateDto,
+    @Body(zodBody(BulkValidateSchema)) dto: BulkValidateDto,
     @CurrentTenant() tenant: TenantContext,
   ): Promise<BulkValidateResult> {
     return this.mappingsService.validateBulk(dto?.rows ?? [], dto?.defaults, tenant);
   }
 
   @Post('bulk/import')
-  @RequirePermissions('mappings.create')
+  @RequirePermissions('mappings.bulk_import')
   @UseGuards(FeatureGuard)
   @RequireFeature('bulk_import')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Import a validated batch of employee mappings (idempotent upsert)' })
   @ApiResponse({ status: 200, description: 'Per-row import results and summary' })
   public async importBulk(
-    @Body() dto: BulkImportDto,
+    @Body(zodBody(BulkImportSchema)) dto: BulkImportDto,
     @CurrentTenant() tenant: TenantContext,
   ): Promise<BulkImportResult> {
     return this.mappingsService.importBulk(dto?.rows ?? [], dto?.defaults, tenant);
@@ -102,7 +115,7 @@ export class MappingsController {
   @ApiResponse({ status: 200, description: 'Updated mapping entity' })
   public async updateMapping(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: UpdateMappingApiDto,
+    @Body(zodBody(UpdateMappingSchema)) dto: UpdateMappingApiDto,
     @CurrentTenant() tenant: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
     return this.mappingsService.update(id, dto, tenant);

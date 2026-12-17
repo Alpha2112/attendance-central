@@ -24,6 +24,16 @@ export interface AuthUser {
   // PLATFORM admin — so the admin's own-tenant/other-tenant workspaces are
   // isolated, while platform-admin endpoints (role-gated) still see all tenants.
   workspaceTenantId?: number | null;
+  // The workspace this session was opened for ('admin' | 'tenant:<subdomain>'),
+  // taken from the JWT `ws` claim minted by a handoff exchange. Null for a plain
+  // password sign-in. A PLATFORM admin may only act inside a tenant workspace
+  // whose subdomain matches it (WorkspaceContextGuard).
+  sessionWorkspace?: string | null;
+  // Whether this session passed two-step verification (JWT `mfa` claim).
+  sessionMfa?: boolean;
+  // Sessions issued before this (ms) are refused — set when the account is
+  // signed out everywhere (two-step reset / turned off).
+  sessionsValidAfter?: number | null;
   // --- Support impersonation (Phase 6) ---
   // Present only while a platform admin is in a read-only "view as tenant"
   // session. When set, scope/tenantId/organizationId above are overridden to the

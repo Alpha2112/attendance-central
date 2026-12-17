@@ -251,6 +251,20 @@ describe('ManualSyncService.fetch', () => {
     expect(h.fetchLogs).toHaveBeenCalledTimes(2);
   });
 
+  it('reads an Anviz terminal log (read-only, one page)', async () => {
+    h.findById.mockResolvedValue({ ...DEVICE, vendor: 'ANVIZ', device_code: 'anviz-01' });
+    h.findMapping.mockResolvedValue({ external_employee_id: 'EMP-1001', metadata: {} });
+    h.fetchLogs.mockResolvedValueOnce({
+      events: [rawEvent('1001', '2026-11-10T08:00:00.000Z', '1001:1')],
+      hasMore: false,
+    });
+    const svc = new ManualSyncService(db, logger);
+    const res = await svc.fetch(1, '2026-11-01', '2026-11-30', 'tester');
+    expect(res.vendor).toBe('ANVIZ');
+    expect(res.candidates).toHaveLength(1);
+    expect(h.fetchLogs).toHaveBeenCalledTimes(1);
+  });
+
   it('marks the job FAILED and throws when the device fetch errors', async () => {
     h.fetchLogs.mockRejectedValue(new Error('ECONNREFUSED'));
     const svc = new ManualSyncService(db, logger);
@@ -321,14 +335,15 @@ describe('ManualSyncService.commit', () => {
 });
 
 describe('ManualSyncService tenant isolation (fetch/commit ownership)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- partial TenantContext fixture
   const TENANT = { userId: 9, scope: 'TENANT', tenantId: 11, organizationId: 21 } as any;
 
   it('fetch refuses a terminal outside the caller workspace', async () => {
     h.findById.mockResolvedValue({ ...DEVICE, tenant_id: 99 });
     const svc = new ManualSyncService(db, logger);
-    await expect(
-      svc.fetch(1, '2026-11-01', '2026-11-30', 'tester', TENANT),
-    ).rejects.toThrow(/not found in your workspace/i);
+    await expect(svc.fetch(1, '2026-11-01', '2026-11-30', 'tester', TENANT)).rejects.toThrow(
+      /not found in your workspace/i,
+    );
   });
 
   it('commit refuses a job whose terminal is outside the caller workspace', async () => {

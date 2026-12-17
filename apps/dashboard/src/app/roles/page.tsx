@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/lib/auth';
 import { Can } from '@/components/can';
+import { RestrictionNotice, restrictionFromError } from '@/components/feature-gate';
+import { useEntitlements, SUSPENDED_LOCK_TITLE } from '@/lib/entitlements';
 
 interface RoleRow {
   id: number;
@@ -25,6 +27,8 @@ interface RoleRow {
   isSystem: boolean;
   permissionCount: number;
   userCount: number;
+  /** Server-computed: may THIS caller edit/delete it (own tenant role / platform). */
+  editable?: boolean;
 }
 interface Permission {
   id: number;
@@ -79,6 +83,21 @@ function Overlay({
 
 export default function RolesPage() {
   const { can } = useAuth();
+  // Expired plan: roles stay viewable; creating, renaming and ADDING permissions
+  // are blocked (server-enforced). Removing permissions and deleting an unused
+  // role remove access, so they stay available. Platform admins may override.
+  const {
+    isActive,
+    isSuspended,
+    isPlatform,
+    loaded: entLoaded,
+    refresh: refreshEntitlements,
+  } = useEntitlements();
+  const expired = entLoaded && !isActive;
+  const writeLocked = expired && !isPlatform;
+  const expiredReason = isSuspended
+    ? `${SUSPENDED_LOCK_TITLE}.`
+    : 'Your subscription has expired — renew to make this change.';
   const [roles, setRoles] = useState<RoleRow[]>([]);
   const [catalog, setCatalog] = useState<Permission[]>([]);
   const [loading, setLoading] = useState(true);
@@ -92,8 +111,18 @@ export default function RolesPage() {
 
   const [permFor, setPermFor] = useState<RoleRow | null>(null);
   const [selectedPerms, setSelectedPerms] = useState<Set<number>>(new Set());
+  const [originalPerms, setOriginalPerms] = useState<Set<number>>(new Set());
   const [permSaving, setPermSaving] = useState(false);
+  /** Server-reported reach of a shared-role change, awaiting explicit confirmation. */
+  const [sharedImpact, setSharedImpact] = useState<string | null>(null);
   const [deleteFor, setDeleteFor] = useState<RoleRow | null>(null);
+
+  /** Server message for a failed write; refreshes plan state on a plan 403. */
+  const failureMessage = async (res: Response, fallback: string): Promise<string> => {
+    const body = await res.json().catch(() => ({}));
+    if (restrictionFromError(body)) void refreshEntitlements();
+    return body?.error?.message || body?.message || fallback;
+  };
 
   const flash = (text: string, type: Toast['type']) => {
     setToast({ text, type });
@@ -155,7 +184,7 @@ export default function RolesPage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: form.name, description: form.description }),
         });
-        if (!res.ok) throw new Error((await res.json())?.error?.message || 'Update failed.');
+        if (!res.ok) throw new Error(await failureMessage(res, 'Update failed.'));
         flash('Role updated.', 'success');
       } else {
         const res = await fetch('/api/roles', {
@@ -168,7 +197,7 @@ export default function RolesPage() {
             permissionIds: [],
           }),
         });
-        if (!res.ok) throw new Error((await res.json())?.error?.message || 'Create failed.');
+        if (!res.ok) throw new Error(await failureMessage(res, 'Create failed.'));
         flash('Role created. Assign its permissions next.', 'success');
       }
       setShowForm(false);
@@ -182,27 +211,33 @@ export default function RolesPage() {
 
   const openPermissions = async (r: RoleRow) => {
     setPermFor(r);
+    setSharedImpact(null);
     setSelectedPerms(new Set());
+    setOriginalPerms(new Set());
     try {
       const res = await fetch(`/api/roles/${r.id}`, { cache: 'no-store' });
       if (res.ok) {
         const detail = await res.json();
         setSelectedPerms(new Set<number>(detail.permissionIds || []));
+        setOriginalPerms(new Set<number>(detail.permissionIds || []));
       }
     } catch {
       /* ignore */
     }
   };
 
-  const togglePerm = (id: number) =>
+  const togglePerm = (id: number) => {
+    setSharedImpact(null); // the confirmed diff no longer matches
     setSelectedPerms((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  };
 
-  const togglePage = (perms: Permission[], on: boolean) =>
+  const togglePage = (perms: Permission[], on: boolean) => {
+    setSharedImpact(null);
     setSelectedPerms((prev) => {
       const next = new Set(prev);
       for (const p of perms) {
@@ -211,18 +246,32 @@ export default function RolesPage() {
       }
       return next;
     });
+  };
 
-  const savePermissions = async () => {
+  const savePermissions = async (confirmSharedImpact = false) => {
     if (!permFor) return;
     setPermSaving(true);
     try {
       const res = await fetch(`/api/roles/${permFor.id}/permissions`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ permissionIds: [...selectedPerms] }),
+        body: JSON.stringify({
+          permissionIds: [...selectedPerms],
+          ...(confirmSharedImpact ? { confirmSharedImpact: true } : {}),
+        }),
       });
-      if (!res.ok) throw new Error((await res.json())?.error?.message || 'Save failed.');
+      if (res.status === 409) {
+        const body = await res.json().catch(() => ({}));
+        if (body?.error?.code === 'SHARED_ROLE_IMPACT') {
+          // Shared role used by several workspaces: ask before applying.
+          setSharedImpact(body.error.message || 'This change affects several workspaces.');
+          return;
+        }
+        throw new Error(body?.error?.message || 'Save failed.');
+      }
+      if (!res.ok) throw new Error(await failureMessage(res, 'Save failed.'));
       flash(`Permissions updated for ${permFor.name}.`, 'success');
+      setSharedImpact(null);
       setPermFor(null);
       await load();
     } catch (err: unknown) {
@@ -236,7 +285,7 @@ export default function RolesPage() {
     if (!deleteFor) return;
     try {
       const res = await fetch(`/api/roles/${deleteFor.id}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error((await res.json())?.error?.message || 'Delete failed.');
+      if (!res.ok) throw new Error(await failureMessage(res, 'Delete failed.'));
       flash(`Role ${deleteFor.name} deleted.`, 'success');
       setDeleteFor(null);
       await load();
@@ -247,6 +296,9 @@ export default function RolesPage() {
 
   const inputCls = 'w-full h-10 rounded-lg border border-border bg-background px-3 text-sm';
   const isSuperAdmin = permFor?.code === 'SUPER_ADMIN';
+  const addsPerms = [...selectedPerms].some((id) => !originalPerms.has(id));
+  // No escalation (server-enforced): a tenant user may only ADD permissions they hold.
+  const cannotGrant = (p: Permission) => !isPlatform && !originalPerms.has(p.id) && !can(p.code);
 
   return (
     <div className="max-w-7xl mx-auto space-y-6 pb-12">
@@ -280,12 +332,35 @@ export default function RolesPage() {
         <Can perm="roles.create">
           <button
             onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 h-9 text-sm font-semibold text-primary-foreground hover:opacity-90"
+            disabled={writeLocked}
+            title={writeLocked ? expiredReason : undefined}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 h-9 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 disabled:pointer-events-none"
           >
             <Plus className="h-4 w-4" /> Create Role
           </button>
         </Can>
       </div>
+
+      {writeLocked && (
+        <RestrictionNotice
+          kind="expired"
+          message="Your subscription has expired. Roles stay available to view. Creating or renaming roles and adding permissions need an active plan; you can still remove permissions and delete unused roles."
+        />
+      )}
+      {expired && isPlatform && (
+        <div
+          role="status"
+          className="rounded-lg border border-violet-500/40 bg-violet-500/10 px-3.5 py-2.5 text-xs text-violet-700 dark:text-violet-300"
+        >
+          <strong>
+            {isSuspended
+              ? 'This workspace is suspended.'
+              : 'This workspace’s subscription has expired.'}
+          </strong>{' '}
+          As a platform admin you can still change its roles — every override is recorded in the
+          audit log.
+        </div>
+      )}
 
       {loading ? (
         <div className="py-20 text-center text-muted-foreground">
@@ -320,23 +395,34 @@ export default function RolesPage() {
                 </span>
               </div>
               <div className="mt-3 flex items-center gap-1 border-t border-border/60 pt-3">
-                <Can perm="roles.assign_permissions">
-                  <button
-                    onClick={() => openPermissions(r)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 h-8 text-xs font-medium text-primary hover:bg-primary/10"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" /> Permissions
-                  </button>
-                </Can>
-                <Can perm="roles.edit">
-                  <button
-                    onClick={() => openEdit(r)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 h-8 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <Pencil className="h-3.5 w-3.5" /> Edit
-                  </button>
-                </Can>
-                {!r.isSystem && (
+                {r.editable !== false && (
+                  <Can perm="roles.assign_permissions">
+                    <button
+                      onClick={() => openPermissions(r)}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 h-8 text-xs font-medium text-primary hover:bg-primary/10"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" /> Permissions
+                    </button>
+                  </Can>
+                )}
+                {r.editable !== false && (
+                  <Can perm="roles.edit">
+                    <button
+                      onClick={() => openEdit(r)}
+                      disabled={writeLocked}
+                      title={writeLocked ? expiredReason : undefined}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 h-8 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      <Pencil className="h-3.5 w-3.5" /> Edit
+                    </button>
+                  </Can>
+                )}
+                {r.editable === false && (
+                  <span className="text-[11px] text-muted-foreground">
+                    Shared role — managed by the platform
+                  </span>
+                )}
+                {!r.isSystem && r.editable !== false && (
                   <Can perm="roles.delete">
                     <button
                       onClick={() => setDeleteFor(r)}
@@ -475,7 +561,12 @@ export default function RolesPage() {
                               <input
                                 type="checkbox"
                                 className="mt-0.5"
-                                disabled={isSuperAdmin}
+                                disabled={isSuperAdmin || cannotGrant(p)}
+                                title={
+                                  cannotGrant(p)
+                                    ? 'You can only grant permissions you hold yourself.'
+                                    : undefined
+                                }
                                 checked={isSuperAdmin || selectedPerms.has(p.id)}
                                 onChange={() => togglePerm(p.id)}
                               />
@@ -495,6 +586,30 @@ export default function RolesPage() {
               </div>
             ))}
           </div>
+          {sharedImpact && (
+            <div
+              role="alert"
+              className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              <p>{sharedImpact}</p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  onClick={() => void savePermissions(true)}
+                  disabled={permSaving}
+                  className="h-8 px-3 rounded-md bg-amber-600 text-white text-xs font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center gap-1.5"
+                >
+                  {permSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Apply to all workspaces
+                </button>
+                <button
+                  onClick={() => setSharedImpact(null)}
+                  className="h-8 px-3 rounded-md text-xs text-amber-900 hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-900/40"
+                >
+                  Keep editing
+                </button>
+              </div>
+            </div>
+          )}
           <div className="flex items-center justify-between mt-4 pt-3 border-t border-border">
             <span className="text-xs text-muted-foreground">
               {isSuperAdmin ? catalog.length : selectedPerms.size} of {catalog.length} selected
@@ -508,8 +623,15 @@ export default function RolesPage() {
               </button>
               {!isSuperAdmin && (
                 <button
-                  onClick={savePermissions}
-                  disabled={permSaving}
+                  onClick={() => void savePermissions()}
+                  disabled={permSaving || !!sharedImpact || (writeLocked && addsPerms)}
+                  title={
+                    writeLocked && addsPerms
+                      ? isSuspended
+                        ? 'This workspace is suspended — you can remove permissions, not add them.'
+                        : 'Your subscription has expired — you can remove permissions, not add them.'
+                      : undefined
+                  }
                   className="h-9 px-4 rounded-lg bg-primary text-primary-foreground text-sm font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center gap-2"
                 >
                   {permSaving && <Loader2 className="h-4 w-4 animate-spin" />}

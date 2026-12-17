@@ -116,7 +116,8 @@ export class HikvisionDeviceAdapter implements AttendanceDeviceAdapter, PushAtte
           host,
           port,
           username: (device.metadata?.['username'] as string) || 'admin',
-          password: (device.metadata?.['password'] as string) || 'Admin12345',
+          // No built-in default: a terminal without a stored password fails auth.
+          password: (device.metadata?.['password'] as string) || '',
           useHttps: this.useHttps,
           timeoutMs: this.timeoutMs,
         },
@@ -222,7 +223,8 @@ export class HikvisionDeviceAdapter implements AttendanceDeviceAdapter, PushAtte
           host,
           port,
           username: (device.metadata?.['username'] as string) || 'admin',
-          password: (device.metadata?.['password'] as string) || 'Admin12345',
+          // No built-in default: a terminal without a stored password fails auth.
+          password: (device.metadata?.['password'] as string) || '',
           useHttps: this.useHttps,
           timeoutMs: this.timeoutMs,
         },
@@ -345,7 +347,8 @@ export class HikvisionDeviceAdapter implements AttendanceDeviceAdapter, PushAtte
           host,
           port,
           username: (device.metadata?.['username'] as string) || 'admin',
-          password: (device.metadata?.['password'] as string) || 'Admin12345',
+          // No built-in default: a terminal without a stored password fails auth.
+          password: (device.metadata?.['password'] as string) || '',
           useHttps: this.useHttps,
           timeoutMs: this.timeoutMs,
         },
@@ -397,7 +400,8 @@ export class HikvisionDeviceAdapter implements AttendanceDeviceAdapter, PushAtte
           host,
           port,
           username: (device.metadata?.['username'] as string) || 'admin',
-          password: (device.metadata?.['password'] as string) || 'Admin12345',
+          // No built-in default: a terminal without a stored password fails auth.
+          password: (device.metadata?.['password'] as string) || '',
           useHttps: this.useHttps,
           timeoutMs: this.timeoutMs,
         },

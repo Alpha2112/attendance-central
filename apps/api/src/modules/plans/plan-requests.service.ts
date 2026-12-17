@@ -7,11 +7,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { DatabaseClient, runInTransaction } from '@attendance/database';
+import { isSubscriptionUsable } from '@attendance/contracts';
 import { AuditService } from '../audit/audit.service.js';
 import { MailerService } from '../mailer/mailer.service.js';
 import { type AuthUser } from '../auth/auth.types.js';
 import { toTenantContext } from '../auth/decorators.js';
 import { resolveWriteTenantId } from '../auth/tenant-scope.js';
+import { tenantAdminRoleMatch } from '../roles/tenant-admin-role.js';
 
 export interface CreateRequestDto {
   planId?: number;
@@ -79,7 +81,9 @@ export class PlanRequestsService {
     if (!dto.planId) throw new BadRequestException('Choose a plan to request.');
 
     const planRows = (await this.db.query(
-      'SELECT id, code, price_monthly FROM plans WHERE id = ? AND status = ? LIMIT 1',
+      // Only public, active plans can be requested — hidden/archived plans are
+      // assigned by the platform directly (subscriptions.manage).
+      'SELECT id, code, price_monthly FROM plans WHERE id = ? AND status = ? AND is_public = 1 LIMIT 1',
       [dto.planId, 'ACTIVE'],
     )) as any[];
     const plan = planRows[0];
@@ -88,7 +92,8 @@ export class PlanRequestsService {
     // Snapshot the current subscription/plan — used for billing-mode validation
     // and to classify the request.
     const curRows = (await this.db.query(
-      `SELECT s.plan_id, s.status AS sub_status, p.code AS plan_code, p.price_monthly
+      `SELECT s.plan_id, s.status AS sub_status, s.current_period_end, s.grace_until,
+              p.code AS plan_code, p.price_monthly
          FROM subscriptions s LEFT JOIN plans p ON p.id = s.plan_id
          WHERE s.tenant_id = ? LIMIT 1`,
       [tenantId],
@@ -96,9 +101,13 @@ export class PlanRequestsService {
     const cur = curRows[0];
     const curPlanId = cur?.plan_id ?? null;
 
-    // Billing-mode rule: you cannot request the plan you are already on (active).
-    const activeSub = cur && ['ACTIVE', 'TRIAL'].includes(String(cur.sub_status));
-    if (activeSub && Number(curPlanId) === Number(dto.planId)) {
+    // Billing-mode rule: you cannot request the plan you are already on while it
+    // is usable. An EXPIRED plan (period + grace over — the same rule the
+    // entitlement checks use) can be requested again: that is a renewal.
+    const usable =
+      cur && ['ACTIVE', 'TRIAL'].includes(String(cur.sub_status)) && isSubscriptionUsable(cur);
+    const samePlan = curPlanId != null && Number(curPlanId) === Number(dto.planId);
+    if (usable && samePlan) {
       throw new BadRequestException(
         `You are already on the ${cur.plan_code ?? plan.code} plan — no request is needed.`,
       );
@@ -117,11 +126,13 @@ export class PlanRequestsService {
 
     const kind = !curPlanId
       ? 'NEW'
-      : Number(plan.price_monthly) > Number(cur.price_monthly)
-        ? 'UPGRADE'
-        : Number(plan.price_monthly) < Number(cur.price_monthly)
-          ? 'DOWNGRADE'
-          : 'CHANGE';
+      : samePlan
+        ? 'RENEWAL'
+        : Number(plan.price_monthly) > Number(cur.price_monthly)
+          ? 'UPGRADE'
+          : Number(plan.price_monthly) < Number(cur.price_monthly)
+            ? 'DOWNGRADE'
+            : 'CHANGE';
 
     const cycle = dto.billingCycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
     const reason = (dto.reason ?? '').trim().slice(0, 1000) || null;
@@ -447,7 +458,7 @@ export class PlanRequestsService {
            JOIN organizations o ON o.id = u.organization_id
            JOIN user_roles ur ON ur.user_id = u.id
            JOIN roles r ON r.id = ur.role_id
-         WHERE o.tenant_id = ? AND r.code = 'TENANT_ADMIN'
+         WHERE o.tenant_id = ? AND ${tenantAdminRoleMatch('r')}
          ORDER BY u.created_at ASC LIMIT 1`,
         [tenantId],
       )) as any[];

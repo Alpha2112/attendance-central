@@ -112,6 +112,9 @@ describe('Outbound Integration & Normalizer Suite', () => {
       const mockDb = {
         query: vi
           .fn()
+          .mockResolvedValueOnce([{ affectedRows: 0 }]) // reapStaleClaims()
+          .mockResolvedValueOnce([]) // paused-organization lookup (none paused)
+          .mockResolvedValueOnce([{ affectedRows: 1 }]) // claim UPDATE
           .mockResolvedValueOnce([
             {
               id: 101,
@@ -120,12 +123,12 @@ describe('Outbound Integration & Normalizer Suite', () => {
               aggregate_type: 'ATTENDANCE',
               aggregate_id: 'EMP-1',
               payload: JSON.stringify({ employeeId: 'EMP-1', punchType: 'IN' }),
-              status: 'PENDING',
+              status: 'CLAIMED',
               attempt_count: 0,
             },
-          ])
+          ]) // SELECT claimed rows
           .mockResolvedValueOnce([]) // No subscribers -> mark published
-          .mockResolvedValueOnce([{ affectedRows: 1 }]), // Update query
+          .mockResolvedValue([{ affectedRows: 1 }]), // trailing UPDATEs
       } as unknown as DatabaseClient;
 
       const dispatcher = new OutboxDispatcher(mockDb, undefined, logger);
@@ -139,6 +142,9 @@ describe('Outbound Integration & Normalizer Suite', () => {
       const mockDb = {
         query: vi
           .fn()
+          .mockResolvedValueOnce([{ affectedRows: 0 }]) // reapStaleClaims()
+          .mockResolvedValueOnce([]) // paused-organization lookup (none paused)
+          .mockResolvedValueOnce([{ affectedRows: 1 }]) // claim UPDATE
           .mockResolvedValueOnce([
             {
               id: 102,
@@ -147,10 +153,10 @@ describe('Outbound Integration & Normalizer Suite', () => {
               aggregate_type: 'ATTENDANCE',
               aggregate_id: 'EMP-2',
               payload: JSON.stringify({ employeeId: 'EMP-2', punchType: 'OUT' }),
-              status: 'PENDING',
+              status: 'CLAIMED',
               attempt_count: 0,
             },
-          ])
+          ]) // SELECT claimed rows
           .mockResolvedValueOnce([
             {
               id: 1,
@@ -171,9 +177,10 @@ describe('Outbound Integration & Normalizer Suite', () => {
 
       expect(result.processed).toBe(1);
       expect(result.failed).toBe(1);
-      // Verify outbox update scheduled next retry without marking as FAILED
+      // Retry returns the event to PENDING with a future available_at (not FAILED),
+      // and releases the claim so another poll can re-claim it after the backoff.
       expect(mockDb.query).toHaveBeenCalledWith(
-        expect.stringContaining('UPDATE outbox_events SET available_at ='),
+        expect.stringContaining("UPDATE outbox_events SET status = 'PENDING', available_at ="),
         expect.anything(),
       );
     });

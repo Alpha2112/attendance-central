@@ -14,6 +14,8 @@ import { RecoveryService } from './recovery.service.js';
 import { RedeliverDto } from './dto/recovery.dto.js';
 import { UseGuards } from '@nestjs/common';
 import { RequirePermissions, CurrentUser, CurrentTenant } from '../auth/decorators.js';
+import { RedeliverSchema } from './dto/recovery.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { type AuthUser, type TenantContext } from '../auth/auth.types.js';
 import { FeatureGuard, RequireFeature } from '../entitlements/feature.guard.js';
 
@@ -51,6 +53,7 @@ export class RecoveryController {
     @Query('errorType') errorType?: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
+    @Query('cursorId') cursorId?: string,
   ) {
     return this.recoveryService.listDeliveries(
       {
@@ -65,6 +68,7 @@ export class RecoveryController {
         errorType,
         limit: limit ? Number(limit) : undefined,
         offset: offset ? Number(offset) : undefined,
+        cursorId: cursorId ? Number(cursorId) : undefined,
       },
       tenant,
     );
@@ -89,7 +93,7 @@ export class RecoveryController {
   @ApiOperation({ summary: 'Manually resend selected punch events to a receiver (idempotent)' })
   @ApiResponse({ status: 200, description: 'Per-event redelivery results' })
   public async redeliver(
-    @Body() dto: RedeliverDto,
+    @Body(zodBody(RedeliverSchema)) dto: RedeliverDto,
     @CurrentUser() user: AuthUser,
     @CurrentTenant() tenant: TenantContext,
   ) {

@@ -15,6 +15,8 @@ import { CreateIntegrationDto } from './dto/create-integration.dto.js';
 import { UpdateIntegrationDto } from './dto/update-integration.dto.js';
 import { type TenantContext } from '../auth/auth.types.js';
 import { tenantScope, resolveWriteTenantId, activeTenantScope } from '../auth/tenant-scope.js';
+import { EntitlementsService } from '../entitlements/entitlements.service.js';
+import { enforceRowFeature } from '../entitlements/feature-enforcement.js';
 
 // Default home organization for platform-scope writes (single-tenant legacy).
 const ORG_ID = 1;
@@ -34,6 +36,10 @@ export const SETUP_FLOW = [
 ] as const;
 export const SETUP_TERMINAL = ['FAILED', 'DISABLED', 'REVOKED'] as const;
 const SETUP_ALL: string[] = [...SETUP_FLOW, ...SETUP_TERMINAL];
+/** Setup targets that only stop delivery â€” allowed on an expired/downgraded plan. */
+const SETUP_HALT_TARGETS = new Set<string>(SETUP_TERMINAL);
+/** `status` values that only stop delivery â€” allowed on an expired/downgraded plan. */
+const HALT_STATUSES = new Set(['PAUSED', 'DISABLED']);
 
 export interface IntegrationListItem {
   id: number;
@@ -60,7 +66,45 @@ export class IntegrationsService {
     @Inject(DatabaseClient) private readonly db: DatabaseClient,
     @Inject(LOGGER_TOKEN) private readonly logger: AppLogger,
     @Inject(AuditService) private readonly audit: AuditService,
+    @Inject(EntitlementsService) private readonly entitlements: EntitlementsService,
   ) {}
+
+  // --------------------------------------------------------------------------
+  // Subscription enforcement (the `webhooks` plan feature + an unexpired plan).
+  // Create is gated by FeatureGuard on the controller; every other write that
+  // configures, re-enables or exercises delivery is gated here. Access-REMOVAL
+  // (disable / revoke / delete) stays allowed on an expired or downgraded plan.
+  // --------------------------------------------------------------------------
+
+  /**
+   * Requires the `webhooks` feature on an unexpired plan. Tenants get the 403
+   * (SUBSCRIPTION_EXPIRED / FEATURE_NOT_IN_PLAN); a platform admin acting inside
+   * the workspace is allowed, with a SUBSCRIPTION_OVERRIDE audit row.
+   */
+  private requireWebhooks(
+    tenant: TenantContext | undefined,
+    rowTenantId: unknown,
+    action: string,
+  ): Promise<void> {
+    return enforceRowFeature({
+      entitlements: this.entitlements,
+      audit: this.audit,
+      tenant,
+      rowTenantId,
+      feature: 'webhooks',
+      action,
+    });
+  }
+
+  /** An update that only stops delivery (PAUSED/DISABLED) â€” allowed when restricted. */
+  private static isHaltOnly(dto: UpdateIntegrationDto): boolean {
+    const fields = Object.entries(dto).filter(([, v]) => v !== undefined);
+    return (
+      fields.length === 1 &&
+      fields[0]![0] === 'status' &&
+      HALT_STATUSES.has(String(fields[0]![1]).toUpperCase())
+    );
+  }
 
   /** Records an integration-management action to the audit trail (fire-and-forget). */
   private auditAction(
@@ -110,7 +154,7 @@ export class IntegrationsService {
   /**
    * A representative normalized punch for examples and test dispatches. The
    * routing identifiers (`organizationId` / `tenantId`) mirror what THIS
-   * integration actually sends live — its configured payload identifiers — so a
+   * integration actually sends live â€” its configured payload identifiers â€” so a
    * test routes on the receiver exactly like real traffic. An identifier that
    * isn't configured is omitted (the receiver then matches a "no identifier"
    * integration), rather than being forced to a hardcoded organization.
@@ -386,7 +430,7 @@ export class IntegrationsService {
       rules['branchId'] = dto.branchId;
     }
     if (dto.deviceCode) {
-      // Accept one code or a comma-separated list → store a single string or an
+      // Accept one code or a comma-separated list â†’ store a single string or an
       // array. The dispatcher's matchesFilter() treats string|array uniformly.
       const codes = String(dto.deviceCode)
         .split(',')
@@ -419,7 +463,7 @@ export class IntegrationsService {
     // context. These are distinct from payload_tenant_id/payload_organization_id,
     // which are the identifiers the receiver matches on (left untouched).
     // Use the caller's home organization whenever they are confined to a
-    // workspace (a true tenant, or a platform admin acting inside a tenant host —
+    // workspace (a true tenant, or a platform admin acting inside a tenant host â€”
     // the WorkspaceContextGuard points organizationId at the workspace's org).
     // Only an unconfined platform admin falls back to the legacy default org.
     const orgId = tenant && !activeTenantScope(tenant).all ? tenant.organizationId : ORG_ID;
@@ -433,8 +477,17 @@ export class IntegrationsService {
     // The guided wizard creates the integration BEFORE the endpoint is known, so
     // an empty endpoint is allowed; `setup_status` tracks where the wizard is and
     // `status` stays non-ACTIVE until activation so the outbox never delivers to a
-    // half-configured integration. The classic drawer flow passes neither and keeps
-    // its existing behaviour (endpoint set, ACTIVE, setup_status CONFIGURED).
+    // half-configured integration. The quick-create flow passes neither: endpoint
+    // set, setup_status CONFIGURED, status PENDING until its test succeeds.
+    // Nothing goes live unverified: a new integration always starts non-ACTIVE
+    // (PENDING unless the caller picks PAUSED/DISABLED). It becomes live through
+    // advanceSetup('ACTIVE') / Re-enable, which require a successful test
+    // delivery (requireVerified).
+    if (String(dto.status ?? '').toUpperCase() === 'ACTIVE') {
+      throw new BadRequestException(
+        'A new integration starts paused. Run "Test connection", then activate it.',
+      );
+    }
     const setupStatus = SETUP_ALL.includes(String(dto.setupStatus ?? '').toUpperCase())
       ? String(dto.setupStatus).toUpperCase()
       : 'CONFIGURED';
@@ -454,7 +507,7 @@ export class IntegrationsService {
         dto.authType || 'HMAC_SHA256',
         `derived:integration-signing-key`,
         signingKeyRef,
-        dto.status || 'ACTIVE',
+        dto.status || 'PENDING',
         setupStatus,
         dto.retryLimit ?? 5,
         dto.timeoutMs ?? 10000,
@@ -477,7 +530,8 @@ export class IntegrationsService {
   /**
    * Advances the guided-setup lifecycle (`setup_status`), the backend source of
    * truth for wizard progress. Idempotent (re-asserting the current state is a
-   * no-op) and forward-only within the happy path, while terminal states
+   * no-op); Back is allowed before activation but a live (ACTIVE) integration can't
+   * be rewound into the happy path, while terminal states
    * (FAILED/DISABLED/REVOKED) are always reachable and allow recovery back into
    * the flow. Reaching ACTIVE also flips `status` to ACTIVE so the outbox begins
    * delivering; DISABLED/REVOKED stop delivery. Ownership is enforced via getRow.
@@ -497,9 +551,22 @@ export class IntegrationsService {
 
     const ci = (SETUP_FLOW as readonly string[]).indexOf(current);
     const ti = (SETUP_FLOW as readonly string[]).indexOf(target);
-    // Reject strictly-backward moves inside the happy path (both in-flow and ti<ci).
-    if (ci >= 0 && ti >= 0 && ti < ci) {
+    // Before activation the wizard's Back buttons may step backward (e.g. VERIFYING â†’
+    // AWAITING_ENDPOINT_CONFIGURATION to fix a wrong URL). That only rewinds progress:
+    // `status` is untouched, so a not-yet-live integration still receives nothing.
+    // Once ACTIVE (live, delivering) it can't be rewound into setup â€” use the terminal
+    // states (DISABLED/REVOKED) or key rotation, which pause delivery explicitly.
+    if (ci >= 0 && ti >= 0 && ti < ci && current === 'ACTIVE') {
       throw new BadRequestException(`Cannot move setup from ${current} back to ${target}.`);
+    }
+    // Stopping delivery (FAILED/DISABLED/REVOKED) is always allowed; anything that
+    // progresses setup or (re-)enables delivery needs the plan feature.
+    if (!SETUP_HALT_TARGETS.has(target)) {
+      await this.requireWebhooks(tenant, row['tenant_id'], 'integrations.setup');
+    }
+    // Going live requires proof the receiver accepts our signed deliveries.
+    if (target === 'ACTIVE') {
+      await this.requireVerified(id, current === 'DISABLED' ? 'reenable' : 'setup');
     }
 
     const sets = ['setup_status = ?', 'setup_updated_at = NOW(6)'];
@@ -518,9 +585,44 @@ export class IntegrationsService {
       tenant,
       'INTEGRATION_SETUP_ADVANCED',
       id,
-      `Setup lifecycle: ${current} → ${target}.`,
+      `Setup lifecycle: ${current} â†’ ${target}.`,
     );
     return this.getDetail(id, tenant);
+  }
+
+  /**
+   * Activation guard: a SUCCESS delivery attempt must exist AFTER the latest
+   * change that could invalidate an earlier success —
+   *  - the last signing-key rotation (`signing_key_rotated_at`), and
+   *  - the last endpoint URL / signing-mode change (`delivery_config_changed_at`);
+   *  - in `setup` mode also the last lifecycle step (`setup_updated_at`), i.e.
+   *    the wizard's VERIFYING step really reached the receiver afterwards.
+   * `reenable` (DISABLED → live, or PATCH status ACTIVE) omits the lifecycle
+   * stamp: an integration verified before it was stopped needn't re-verify
+   * unless its key or target changed since. Timestamps compare DB-side (no
+   * app/DB clock skew). Any unexpected lookup result fails closed.
+   */
+  private async requireVerified(id: number, mode: 'setup' | 'reenable'): Promise<void> {
+    const since = [
+      "COALESCE(i.signing_key_rotated_at, TIMESTAMP('1970-01-01'))",
+      "COALESCE(i.delivery_config_changed_at, TIMESTAMP('1970-01-01'))",
+      ...(mode === 'setup' ? ["COALESCE(i.setup_updated_at, TIMESTAMP('1970-01-01'))"] : []),
+    ];
+    const rows = await this.db.query<any[]>(
+      `SELECT 1 AS ok FROM delivery_attempts da
+         INNER JOIN integrations i ON i.id = da.integration_id
+        WHERE da.integration_id = ? AND da.status = 'SUCCESS'
+          AND da.created_at >= GREATEST(${since.join(', ')})
+        LIMIT 1`,
+      [id],
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new BadRequestException(
+        mode === 'reenable'
+          ? 'This integration has not delivered successfully since its endpoint or signing key last changed. Run "Test connection" before enabling it.'
+          : 'Run verification first: a test delivery must succeed before the integration can go live.',
+      );
+    }
   }
 
   /**
@@ -531,11 +633,12 @@ export class IntegrationsService {
    * credential, then re-verifies. Returns the detail (with the new public key).
    */
   public async rotateKey(id: number, tenant?: TenantContext): Promise<Record<string, unknown>> {
-    await this.getRow(id, tenant); // ownership (404 across tenants)
+    const row = await this.getRow(id, tenant); // ownership (404 across tenants)
+    await this.requireWebhooks(tenant, row['tenant_id'], 'integrations.rotate_key');
     const newRef = crypto.randomUUID();
     await this.db.query(
       `UPDATE integrations
-         SET signing_key_ref = ?, status = 'PENDING',
+         SET signing_key_ref = ?, signing_key_rotated_at = NOW(6), status = 'PENDING',
              setup_status = 'AWAITING_RECEIVER_REGISTRATION', setup_updated_at = NOW(6)
        WHERE id = ?`,
       [newRef, id],
@@ -556,7 +659,55 @@ export class IntegrationsService {
     dto: UpdateIntegrationDto,
     tenant?: TenantContext,
   ): Promise<Record<string, unknown>> {
-    await this.getRow(id, tenant);
+    const row = await this.getRow(id, tenant); // ownership (404 across tenants)
+    if (!IntegrationsService.isHaltOnly(dto)) {
+      await this.requireWebhooks(tenant, row['tenant_id'], 'integrations.update');
+    }
+
+    // A new endpoint or signing mode invalidates earlier successful deliveries as
+    // proof of a working receiver (see requireVerified).
+    const targetChanged =
+      (dto.endpointUrl !== undefined &&
+        String(dto.endpointUrl) !== String(row['endpoint_url'] ?? '')) ||
+      (dto.authType !== undefined && String(dto.authType) !== String(row['auth_type'] ?? ''));
+    // Turning delivery ON via a plain status edit gets the same verification as
+    // the setup lifecycle / Re-enable — otherwise PATCH {status:'ACTIVE'} would
+    // bypass it. Activating in the same request as a target change can't have
+    // been verified yet, so it is rejected outright.
+    const activating =
+      String(dto.status ?? '').toUpperCase() === 'ACTIVE' &&
+      String(row['status'] ?? '').toUpperCase() !== 'ACTIVE';
+    if (activating) {
+      if (targetChanged) {
+        throw new BadRequestException(
+          'Save the new endpoint/signing mode first, run "Test connection", then enable the integration.',
+        );
+      }
+      await this.requireVerified(id, 'reenable');
+    }
+    // A LIVE integration that stays live must not start delivering to an
+    // unverified endpoint/signing mode, and pausing it instead would let the
+    // dispatcher finalize its events as PUBLISHED with no delivery. So the new
+    // target is probed first (signed sample event); on failure nothing changes
+    // and deliveries continue to the current endpoint.
+    const staysLive =
+      String(row['status'] ?? '').toUpperCase() === 'ACTIVE' &&
+      String(dto.status ?? 'ACTIVE').toUpperCase() === 'ACTIVE';
+    if (targetChanged && staysLive) {
+      const probe = await this.runTestDelivery(row, {
+        endpointUrl: dto.endpointUrl ?? String(row['endpoint_url'] ?? ''),
+        authType: dto.authType ?? String(row['auth_type'] ?? ''),
+      });
+      if (!probe['success']) {
+        const why =
+          probe['httpStatus'] != null
+            ? `HTTP ${String(probe['httpStatus'])}`
+            : String(probe['error'] ?? 'no response');
+        throw new BadRequestException(
+          `The new endpoint did not accept a signed test delivery (${why}). Nothing was changed; deliveries continue to the current endpoint.`,
+        );
+      }
+    }
 
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -564,6 +715,7 @@ export class IntegrationsService {
       sets.push(`${col} = ?`);
       params.push(val);
     };
+    if (targetChanged) sets.push('delivery_config_changed_at = NOW(6)');
     if (dto.name !== undefined) setCol('name', dto.name);
     if (dto.targetType !== undefined) setCol('target_type', dto.targetType);
     if (dto.endpointUrl !== undefined) setCol('endpoint_url', dto.endpointUrl);
@@ -619,9 +771,24 @@ export class IntegrationsService {
    */
   public async testDispatch(id: number, tenant?: TenantContext): Promise<Record<string, unknown>> {
     const row = await this.getRow(id, tenant);
-    const endpointUrl = String(row['endpoint_url']);
+    await this.requireWebhooks(tenant, row['tenant_id'], 'integrations.test');
+    return this.runTestDelivery(row);
+  }
+
+  /**
+   * Sends one signed sample event and records it in delivery_attempts. `target`
+   * probes an endpoint URL / signing mode that is NOT saved yet (update() uses it
+   * to verify a live integration's new target before committing it). Callers
+   * enforce ownership and the plan feature first.
+   */
+  private async runTestDelivery(
+    row: Record<string, unknown>,
+    target: { endpointUrl?: string; authType?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const id = Number(row['id']);
+    const endpointUrl = String(target.endpointUrl ?? row['endpoint_url']);
     const timeoutMs = Number(row['timeout_ms'] ?? 10000);
-    const authType = String(row['auth_type'] || 'HMAC_SHA256').toUpperCase();
+    const authType = String(target.authType || row['auth_type'] || 'HMAC_SHA256').toUpperCase();
     const isSigned = authType !== 'NONE';
 
     const sample = this.sampleEvent(this.payloadIdentifiers(row));
@@ -706,7 +873,7 @@ export class IntegrationsService {
    *
    * - With `integrationId` (edit mode) the payload is signed with that
    *   integration's real derived key, so a correctly-configured receiver
-   *   verifies it and answers 2xx — a genuine end-to-end test.
+   *   verifies it and answers 2xx â€” a genuine end-to-end test.
    * - Without an id (create mode) the payload is signed with a provisional key.
    *   It proves reachability and shows the signed request + signature, but the
    *   receiver cannot verify it until the integration is saved and its signing
@@ -726,6 +893,12 @@ export class IntegrationsService {
     if (integrationId && integrationId > 0) {
       savedRow = await this.getRow(integrationId, tenant);
     }
+    // A real outbound signed request â€” needs the plan feature like a test send.
+    await this.requireWebhooks(
+      tenant,
+      savedRow?.['tenant_id'] ?? null,
+      'integrations.test_reachability',
+    );
     const url = (endpointUrl || '').trim();
     if (!/^https?:\/\/.+/i.test(url)) {
       return {
@@ -783,7 +956,7 @@ export class IntegrationsService {
       const response = await this.httpPost(url, payload, headers, timeout);
       httpStatus = response.statusCode;
       responseExcerpt = response.body.slice(0, 300);
-      reachable = true; // got an HTTP response → host is up and the URL routes
+      reachable = true; // got an HTTP response â†’ host is up and the URL routes
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : String(err);
     }

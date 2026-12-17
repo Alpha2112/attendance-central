@@ -263,7 +263,11 @@ export class SubscriptionsService {
     near(usage.users, entitlements.maxUsers, 'users');
     near(usage.devices, entitlements.maxDevices, 'devices');
     near(usage.deviceModels, entitlements.deviceModelLimit, 'device models');
-    if (entitlements.hasSubscription && !entitlements.active) {
+    if (entitlements.suspended) {
+      warnings.unshift(
+        'This workspace is suspended by the platform — changes and webhook delivery are paused until it is reactivated. Contact support.',
+      );
+    } else if (entitlements.hasSubscription && !entitlements.active) {
       warnings.push('Your subscription has expired — renew to continue creating or syncing.');
     }
     return { entitlements, usage, warnings, nextPayment: computeNextPayment(entitlements) };

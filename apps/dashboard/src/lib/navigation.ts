@@ -14,6 +14,7 @@ import {
   Settings as SettingsIcon,
   Users,
   ShieldCheck,
+  KeyRound,
 } from 'lucide-react';
 import type React from 'react';
 
@@ -149,5 +150,20 @@ export const APP_PAGES: AppPage[] = [
     icon: ShieldCheck,
     group: 'Access Control',
     keywords: 'rbac access permission catalog',
+  },
+  {
+    name: 'Security',
+    href: '/security',
+    permission: 'security.view',
+    icon: KeyRound,
+    group: 'Access Control',
+    keywords: 'two-step 2fa mfa totp authenticator policy reset',
+  },
+  {
+    name: 'Two-step sign-in (my account)',
+    href: '/account/security',
+    icon: KeyRound,
+    group: 'Account',
+    keywords: '2fa mfa totp authenticator qr recovery codes',
   },
 ];

@@ -12,6 +12,14 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { UsersService } from './users.service.js';
+import {
+  CreateUserSchema,
+  UpdateUserSchema,
+  SetUserStatusSchema,
+  ResetUserPasswordSchema,
+  AssignUserRolesSchema,
+} from './dto/users.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { RequirePermissions, CurrentUser, CurrentTenant } from '../auth/decorators.js';
 import { type AuthUser, type TenantContext } from '../auth/auth.types.js';
 
@@ -38,7 +46,7 @@ export class UsersController {
   @RequirePermissions('users.create')
   @ApiOperation({ summary: 'Create a user' })
   public create(
-    @Body()
+    @Body(zodBody(CreateUserSchema))
     dto: {
       email?: string;
       fullName?: string;
@@ -55,7 +63,8 @@ export class UsersController {
   @RequirePermissions('users.edit')
   public update(
     @Param('id') id: string,
-    @Body() dto: { email?: string; fullName?: string; status?: string; avatarUrl?: string | null },
+    @Body(zodBody(UpdateUserSchema))
+    dto: { email?: string; fullName?: string; status?: string; avatarUrl?: string | null },
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.usersService.update(Number(id), dto, tenant);
@@ -65,7 +74,7 @@ export class UsersController {
   @RequirePermissions('users.activate')
   public setStatus(
     @Param('id') id: string,
-    @Body() dto: { active?: boolean },
+    @Body(zodBody(SetUserStatusSchema)) dto: { active?: boolean },
     @CurrentUser() actor: AuthUser,
     @CurrentTenant() tenant: TenantContext,
   ) {
@@ -77,7 +86,7 @@ export class UsersController {
   @HttpCode(HttpStatus.OK)
   public resetPassword(
     @Param('id') id: string,
-    @Body() dto: { newPassword?: string },
+    @Body(zodBody(ResetUserPasswordSchema)) dto: { newPassword?: string },
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.usersService.resetPassword(Number(id), dto?.newPassword, tenant);
@@ -87,7 +96,7 @@ export class UsersController {
   @RequirePermissions('users.assign_roles')
   public assignRoles(
     @Param('id') id: string,
-    @Body() dto: { roleIds?: number[] },
+    @Body(zodBody(AssignUserRolesSchema)) dto: { roleIds?: number[] },
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.usersService.assignRoles(Number(id), dto?.roleIds ?? [], tenant);

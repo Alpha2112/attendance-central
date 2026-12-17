@@ -1,14 +1,38 @@
 import {
   Injectable,
   Inject,
+  Optional,
   NotFoundException,
   BadRequestException,
   ForbiddenException,
 } from '@nestjs/common';
-import { DatabaseClient, UserRepository, RoleRepository, hashPassword } from '@attendance/database';
+import {
+  DatabaseClient,
+  UserRepository,
+  RoleRepository,
+  hashPassword,
+  runInTransaction,
+  bindToConnection,
+} from '@attendance/database';
 import { type TenantContext } from '../auth/auth.types.js';
 import { activeTenantScope } from '../auth/tenant-scope.js';
-import { EntitlementsService } from '../entitlements/entitlements.service.js';
+import {
+  EntitlementsService,
+  type EntitlementViolation,
+} from '../entitlements/entitlements.service.js';
+import { buildOverrideAuditEntry } from '../entitlements/override-audit.js';
+import { AuditService } from '../audit/audit.service.js';
+import { tenantAdminRoleMatch } from '../roles/tenant-admin-role.js';
+
+/**
+ * Whose plan governs a user write, and whether the caller is a platform admin
+ * acting inside that tenant's workspace (allowed past the plan, but audited).
+ */
+interface PlanContext {
+  tenantId: number;
+  override: boolean;
+  actorId: number;
+}
 
 export interface UserRoleView {
   id: number;
@@ -24,6 +48,7 @@ export interface UserView {
   status: string;
   mustChangePassword: boolean;
   lastLoginAt: string | null;
+  mfaEnabled: boolean; // two-step sign-in is on
   roles: UserRoleView[];
   createdAt: string;
 }
@@ -38,22 +63,29 @@ export class UsersService {
   constructor(
     @Inject(DatabaseClient) private readonly db: DatabaseClient,
     @Inject(EntitlementsService) private readonly entitlements: EntitlementsService,
+    @Optional() @Inject(AuditService) private readonly audit?: AuditService,
   ) {
     this.users = new UserRepository(this.db);
     this.roles = new RoleRepository(this.db);
   }
 
   public async list(tenant?: TenantContext): Promise<UserView[]> {
-    const rows = await this.users.list();
-    const orgIds = await this.tenantOrgIds(tenant);
-    const scoped = orgIds ? rows.filter((u) => orgIds.has(Number(u.organization_id))) : rows;
-    const views = await Promise.all(
-      scoped.map(async (u) => {
-        const roles = await this.users.getRoles(u.id);
-        return this.toView(u, roles);
-      }),
-    );
-    return views;
+    // Scope in SQL: a confined caller never loads other tenants' users.
+    const active = tenant ? activeTenantScope(tenant) : null;
+    let rows;
+    if (!active || active.all) {
+      rows = await this.users.list();
+    } else if (active.tenantId == null) {
+      return [];
+    } else {
+      rows = await this.users.listByTenant(active.tenantId);
+      // Defence in depth: same org-membership filter as before the SQL scoping.
+      const orgIds = await this.tenantOrgIds(tenant);
+      rows = rows.filter((u) => orgIds?.has(Number(u.organization_id)));
+    }
+    // One role query for the whole page instead of one per user.
+    const rolesByUser = await this.users.getRolesForUsers(rows.map((u) => u.id));
+    return rows.map((u) => this.toView(u, rolesByUser.get(u.id) ?? []));
   }
 
   public async getOne(id: number, tenant?: TenantContext): Promise<UserView> {
@@ -106,10 +138,6 @@ export class UsersService {
     const email = this.requireEmail(dto.email);
     const fullName = this.requireName(dto.fullName);
     const password = this.requirePassword(dto.password);
-    // Subscription enforcement (Phase 3): respect the tenant's user limit.
-    if (tenant && tenant.scope === 'TENANT' && tenant.tenantId != null) {
-      await this.entitlements.assertCanAddUser(tenant.tenantId);
-    }
     if (await this.users.findByEmail(email)) {
       throw new BadRequestException(`A user with email "${email}" already exists.`);
     }
@@ -118,15 +146,55 @@ export class UsersService {
     const organizationId =
       tenant && !activeTenantScope(tenant).all ? tenant.organizationId : undefined;
     await this.assertRolesAssignable(dto.roleIds ?? [], tenant);
-    const id = await this.users.create({
-      email,
-      fullName,
-      passwordHash,
-      organizationId,
-      status: dto.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
-      mustChangePassword: true,
-    });
-    await this.assignValidRoles(id, dto.roleIds ?? [], tenant);
+    // Validate the roles BEFORE creating the user, so a bad role id can't leave
+    // a role-less user behind (one that would still use up a paid seat).
+    const roleIds = await this.validRoleIds(dto.roleIds ?? [], tenant);
+    // The user row and its roles are written together on one client: inside the
+    // transaction below they commit (or roll back) as a unit.
+    const insert = async (users: UserRepository = this.users) => {
+      const newId = await users.create({
+        email,
+        fullName,
+        passwordHash,
+        organizationId,
+        status: dto.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+        mustChangePassword: true,
+      });
+      await users.setRoles(newId, roleIds);
+      return newId;
+    };
+
+    // Subscription enforcement: the tenant's user limit and an active
+    // subscription. count→check→insert runs under a per-tenant row lock
+    // (SELECT … FOR UPDATE on tenants) so parallel creates can't overshoot the
+    // cap. Grandfathered (no subscription) and unconfined platform calls skip it.
+    // The lock, the count and the insert all run on the transaction's single
+    // connection (`tx`), so a waiting request never needs a second pool
+    // connection while the lock is held (no pool starvation under load).
+    const ctx = this.planContext(tenant);
+    let id: number;
+    try {
+      id = ctx
+        ? await runInTransaction(this.db, async (conn) => {
+            const tx = bindToConnection(conn);
+            await tx.query('SELECT id FROM tenants WHERE id = ? FOR UPDATE', [ctx.tenantId]);
+            this.enforce(
+              await this.entitlements.userAddViolation(ctx.tenantId, tx),
+              ctx,
+              'users.create',
+            );
+            return insert(new UserRepository(tx));
+          })
+        : await insert();
+    } catch (err) {
+      // Email is unique platform-wide (uq_users_email). Two concurrent creates
+      // with the same address both pass the pre-check above; the loser hits the
+      // unique index — report it as the same clean 400, not a 500.
+      if ((err as { code?: string })?.code === 'ER_DUP_ENTRY') {
+        throw new BadRequestException(`A user with email "${email}" already exists.`);
+      }
+      throw err;
+    }
     return this.getOne(id, tenant);
   }
 
@@ -138,6 +206,7 @@ export class UsersService {
     const existing = await this.users.findById(id);
     if (!existing) throw new NotFoundException(`User ${id} not found`);
     await this.assertInTenant(Number(existing.organization_id), tenant, `User ${id} not found`);
+    await this.enforceActive(tenant, 'users.update');
     const patch: { email?: string; fullName?: string; status?: string; avatarUrl?: string | null } =
       {};
     if (dto.email !== undefined) {
@@ -167,6 +236,9 @@ export class UsersService {
     if (!active && id === actingUserId) {
       throw new ForbiddenException('You cannot deactivate your own account.');
     }
+    // Activation needs an active subscription; deactivation (removing access)
+    // stays allowed on an expired plan.
+    if (active) await this.enforceActive(tenant, 'users.activate');
     await this.users.update(id, { status: active ? 'ACTIVE' : 'INACTIVE' });
     return this.getOne(id, tenant);
   }
@@ -193,6 +265,7 @@ export class UsersService {
     const existing = await this.users.findById(id);
     if (!existing) throw new NotFoundException(`User ${id} not found`);
     await this.assertInTenant(Number(existing.organization_id), tenant, `User ${id} not found`);
+    await this.enforceActive(tenant, 'users.assign_roles');
     await this.assertRolesAssignable(roleIds, tenant);
     await this.assignValidRoles(id, roleIds, tenant);
     return this.getOne(id, tenant);
@@ -214,6 +287,47 @@ export class UsersService {
   }
 
   // ---------------- helpers ----------------
+
+  /**
+   * Whose plan governs a user write: the caller's active workspace tenant.
+   * Null (no enforcement) for legacy no-context calls and an unconfined platform
+   * view. Reset password, deactivate and delete never call this — they only
+   * remove access, so they stay allowed on an expired subscription.
+   */
+  private planContext(tenant?: TenantContext): PlanContext | null {
+    if (!tenant) return null;
+    const active = activeTenantScope(tenant);
+    if (active.all || active.tenantId == null) return null;
+    return {
+      tenantId: active.tenantId,
+      override: tenant.scope === 'PLATFORM',
+      actorId: tenant.userId,
+    };
+  }
+
+  /** Blocks (tenant) or audits (platform override) a write on an expired plan. */
+  private async enforceActive(tenant: TenantContext | undefined, action: string): Promise<void> {
+    const ctx = this.planContext(tenant);
+    if (!ctx) return;
+    this.enforce(await this.entitlements.activeViolation(ctx.tenantId), ctx, action);
+  }
+
+  /** Tenants get the 403; a platform-admin override is allowed and audited. */
+  private enforce(violation: EntitlementViolation | null, ctx: PlanContext, action: string): void {
+    if (!violation) return;
+    if (!ctx.override) throw EntitlementsService.toForbidden(violation);
+    this.audit?.record(
+      buildOverrideAuditEntry({
+        actor: { id: ctx.actorId },
+        tenantId: ctx.tenantId,
+        resource: action,
+        resourceType: 'limit',
+        reason: violation.error,
+        planCode: violation.planCode,
+        details: violation.details,
+      }),
+    );
+  }
 
   /**
    * A tenant-confined caller (a tenant admin, or a platform admin acting inside a
@@ -241,7 +355,7 @@ export class UsersService {
             SELECT p2.code FROM roles tr
               JOIN role_permissions rp2 ON rp2.role_id = tr.id
               JOIN permissions p2 ON p2.id = rp2.permission_id
-            WHERE tr.code = 'TENANT_ADMIN'
+            WHERE ${tenantAdminRoleMatch('tr')}
           )`,
       unique,
     )) as Array<{ id: number; name: string; code: string }>;
@@ -258,6 +372,11 @@ export class UsersService {
     roleIds: number[],
     tenant?: TenantContext,
   ): Promise<void> {
+    await this.users.setRoles(userId, await this.validRoleIds(roleIds, tenant));
+  }
+
+  /** De-duplicated role ids, each verified to exist and be visible to the caller. */
+  private async validRoleIds(roleIds: number[], tenant?: TenantContext): Promise<number[]> {
     const unique = [...new Set(roleIds.map((r) => Number(r)).filter((r) => Number.isFinite(r)))];
     // Tenant isolation: a confined caller may only assign global/system roles
     // (organization_id NULL) or roles owned by its own tenant's organizations.
@@ -273,7 +392,7 @@ export class UsersService {
         throw new BadRequestException(`Role ${rid} does not exist.`);
       }
     }
-    await this.users.setRoles(userId, unique);
+    return unique;
   }
 
   private requireEmail(email: string | undefined): string {
@@ -307,6 +426,7 @@ export class UsersService {
       status: u.status,
       mustChangePassword: u.must_change_password === 1,
       lastLoginAt: u.last_login_at ? new Date(u.last_login_at).toISOString() : null,
+      mfaEnabled: !!u.mfa_enabled_at,
       roles: roles.map((r) => ({ id: r.id, code: r.code, name: r.name })),
       createdAt: u.created_at ? new Date(u.created_at).toISOString() : new Date().toISOString(),
     };

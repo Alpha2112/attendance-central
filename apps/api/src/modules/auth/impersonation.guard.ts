@@ -1,4 +1,10 @@
-import { Injectable, CanActivate, ExecutionContext, ForbiddenException, Inject } from '@nestjs/common';
+import {
+  Injectable,
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  Inject,
+} from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { ALLOW_DURING_IMPERSONATION_KEY } from './decorators.js';
 import { type AuthUser } from './auth.types.js';
@@ -22,9 +28,7 @@ export class ImpersonationReadOnlyGuard implements CanActivate {
   constructor(@Inject(Reflector) private readonly reflector: Reflector) {}
 
   public canActivate(context: ExecutionContext): boolean {
-    const req = context
-      .switchToHttp()
-      .getRequest<{ method?: string; user?: AuthUser }>();
+    const req = context.switchToHttp().getRequest<{ method?: string; user?: AuthUser }>();
     const user = req.user;
     // Not impersonating, or a read request: nothing to enforce.
     if (!user?.impersonation) return true;

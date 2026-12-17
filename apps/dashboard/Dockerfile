@@ -23,4 +23,10 @@ COPY --from=builder /app/apps/dashboard/public ./apps/dashboard/public
 
 EXPOSE 3000
 USER node
+
+# Container liveness via the bundled node runtime (no curl/wget dependency).
+# Any <400 response from the app root is healthy (tolerates the auth redirect).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "require('http').get('http://127.0.0.1:'+(process.env.PORT||3000)+'/',r=>process.exit(r.statusCode<400?0:1)).on('error',()=>process.exit(1))"
+
 CMD ["node", "apps/dashboard/server.js"]

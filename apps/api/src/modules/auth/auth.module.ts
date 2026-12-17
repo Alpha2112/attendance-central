@@ -2,10 +2,13 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
+import { MfaService } from './mfa.service.js';
+import { SecurityController } from './security.controller.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
 import { PermissionsGuard } from './permissions.guard.js';
 import { ImpersonationReadOnlyGuard } from './impersonation.guard.js';
 import { WorkspaceContextGuard } from './workspace-context.guard.js';
+import { RateLimitGuard } from '../common/rate-limit.guard.js';
 
 /**
  * Registers authentication + authorization globally. JwtAuthGuard runs first
@@ -13,15 +16,19 @@ import { WorkspaceContextGuard } from './workspace-context.guard.js';
  * @RequirePermissions. Order follows provider registration order.
  */
 @Module({
-  controllers: [AuthController],
+  controllers: [AuthController, SecurityController],
   providers: [
     AuthService,
+    MfaService,
+    // Per-route brute-force limiter for the public auth endpoints (applied via
+    // @UseGuards(RateLimitGuard) + @RateLimit on login / handoff-exchange).
+    RateLimitGuard,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     // Rebinds the request to the tenant workspace in the host (after auth).
     { provide: APP_GUARD, useClass: WorkspaceContextGuard },
     { provide: APP_GUARD, useClass: PermissionsGuard },
     { provide: APP_GUARD, useClass: ImpersonationReadOnlyGuard },
   ],
-  exports: [AuthService],
+  exports: [AuthService, MfaService],
 })
 export class AuthModule {}

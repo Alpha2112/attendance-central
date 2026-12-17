@@ -86,7 +86,7 @@ export function DeviceMultiSelect({
                 >
                   {c}
                   <X
-                    className="h-2.5 w-2.5 cursor-pointer hover:text-rose-500"
+                    className="h-2.5 w-2.5 cursor-pointer hover:text-danger-500"
                     onClick={(e) => {
                       e.stopPropagation();
                       toggle(c);

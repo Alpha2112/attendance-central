@@ -30,7 +30,9 @@ const { IntegrationsService } = await import('../modules/integrations/integratio
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as any;
 const db = { query: h.dbQuery } as any;
 const audit = { record: vi.fn() } as any;
-const makeSvc = () => new IntegrationsService(db, logger, audit);
+// Plan checks always pass here — subscription enforcement has its own spec.
+const entitlements = { featureViolation: vi.fn(async () => null) } as any;
+const makeSvc = () => new IntegrationsService(db, logger, audit, entitlements);
 
 const TENANT_A = { userId: 1, organizationId: 10, tenantId: 100, scope: 'TENANT' as const };
 const PLATFORM = { userId: 9, organizationId: 1, tenantId: 3, scope: 'PLATFORM' as const };
@@ -183,7 +185,8 @@ describe('IntegrationsService — guided setup lifecycle (advanceSetup)', () => 
   });
 
   it('advances forward and flips status to ACTIVE when reaching ACTIVE', async () => {
-    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'CONFIGURED' }]); // getRow
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'VERIFYING' }]); // getRow
+    h.dbQuery.mockResolvedValueOnce([{ ok: 1 }]); // verification: a SUCCESS attempt exists
     h.dbQuery.mockResolvedValue({}); // UPDATE
     const svc = makeSvc();
     vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7, setupStatus: 'ACTIVE' });
@@ -196,7 +199,32 @@ describe('IntegrationsService — guided setup lifecycle (advanceSetup)', () => 
     expect(upd![1]).toEqual(['ACTIVE', 7]);
   });
 
-  it('rejects a backward move within the happy path', async () => {
+  it('allows the wizard Back step before activation without touching delivery status', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'VERIFYING' }]); // getRow
+    h.dbQuery.mockResolvedValue({}); // UPDATE
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await svc.advanceSetup(7, 'AWAITING_ENDPOINT_CONFIGURATION', TENANT_A);
+    const upd = h.dbQuery.mock.calls.find((c) =>
+      /UPDATE integrations SET setup_status/i.test(c[0]),
+    );
+    expect(upd![1]).toEqual(['AWAITING_ENDPOINT_CONFIGURATION', 7]);
+    expect(upd![0]).not.toMatch(/\bstatus = '/); // only setup_status, never `status`
+  });
+
+  it('allows Back from endpoint configuration to receiver registration', async () => {
+    h.dbQuery.mockResolvedValueOnce([
+      { id: 7, tenant_id: 100, setup_status: 'AWAITING_ENDPOINT_CONFIGURATION' },
+    ]);
+    h.dbQuery.mockResolvedValue({});
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await expect(
+      svc.advanceSetup(7, 'AWAITING_RECEIVER_REGISTRATION', TENANT_A),
+    ).resolves.toBeTruthy();
+  });
+
+  it('rejects rewinding a live (ACTIVE) integration back into setup', async () => {
     h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'ACTIVE' }]); // getRow
     await expect(makeSvc().advanceSetup(7, 'CONFIGURED', TENANT_A)).rejects.toThrow(
       BadRequestException,
@@ -213,7 +241,8 @@ describe('IntegrationsService — guided setup lifecycle (advanceSetup)', () => 
   });
 
   it('records an audit entry on a successful advance', async () => {
-    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'CONFIGURED' }]); // getRow
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'VERIFYING' }]); // getRow
+    h.dbQuery.mockResolvedValueOnce([{ ok: 1 }]); // verification: a SUCCESS attempt exists
     h.dbQuery.mockResolvedValue({}); // UPDATE
     const svc = makeSvc();
     vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
@@ -221,6 +250,261 @@ describe('IntegrationsService — guided setup lifecycle (advanceSetup)', () => 
     expect(audit.record).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'INTEGRATION_SETUP_ADVANCED', resourceId: '7' }),
     );
+  });
+});
+
+describe('IntegrationsService — activation requires a successful verification', () => {
+  const noUpdate = () =>
+    h.dbQuery.mock.calls.every((c) => !/UPDATE integrations/i.test(c[0] as string));
+  const verifySql = () =>
+    h.dbQuery.mock.calls.find((c) => /FROM delivery_attempts/i.test(c[0] as string));
+
+  it('rejects VERIFYING → ACTIVE when no test delivery succeeded since the last setup change', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'VERIFYING' }]); // getRow
+    h.dbQuery.mockResolvedValueOnce([]); // no SUCCESS attempt
+    await expect(makeSvc().advanceSetup(7, 'ACTIVE', TENANT_A)).rejects.toThrow(
+      /Run verification first/,
+    );
+    expect(noUpdate()).toBe(true);
+    expect(verifySql()![0]).toMatch(/setup_updated_at/); // must be AFTER the last change
+    expect(verifySql()![1]).toEqual([7]);
+  });
+
+  it('rejects skipping straight from an early setup step to ACTIVE', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'DRAFT' }]);
+    h.dbQuery.mockResolvedValueOnce([]);
+    await expect(makeSvc().advanceSetup(7, 'ACTIVE', TENANT_A)).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(noUpdate()).toBe(true);
+  });
+
+  it('fails closed when the verification lookup returns something unexpected', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'VERIFYING' }]);
+    h.dbQuery.mockResolvedValueOnce({}); // not a row array
+    await expect(makeSvc().advanceSetup(7, 'ACTIVE', TENANT_A)).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(noUpdate()).toBe(true);
+  });
+
+  it('re-enabling DISABLED → ACTIVE requires a past successful delivery (any time)', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'DISABLED' }]);
+    h.dbQuery.mockResolvedValueOnce([]);
+    await expect(makeSvc().advanceSetup(7, 'ACTIVE', TENANT_A)).rejects.toThrow(/Test connection/);
+    expect(verifySql()![0]).not.toMatch(/setup_updated_at/);
+    // Only attempts signed with the CURRENT key count (rotate → disable → re-enable).
+    expect(verifySql()![0]).toMatch(/signing_key_rotated_at/);
+    expect(verifySql()![0]).toMatch(/delivery_config_changed_at/);
+    expect(noUpdate()).toBe(true);
+  });
+
+  it('re-enables a previously verified DISABLED integration', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'DISABLED' }]);
+    h.dbQuery.mockResolvedValueOnce([{ ok: 1 }]);
+    h.dbQuery.mockResolvedValue({});
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await svc.advanceSetup(7, 'ACTIVE', TENANT_A);
+    expect(noUpdate()).toBe(false);
+  });
+
+  it('rotateKey stamps signing_key_rotated_at so older successes stop counting', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'ACTIVE' }]); // getRow
+    h.dbQuery.mockResolvedValue({});
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await svc.rotateKey(7, TENANT_A);
+    const upd = h.dbQuery.mock.calls.find((c) => /SET signing_key_ref/i.test(c[0] as string));
+    expect(upd![0]).toMatch(/signing_key_rotated_at = NOW\(6\)/);
+  });
+
+  it('halting (DISABLED) never needs a verification lookup', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ id: 7, tenant_id: 100, setup_status: 'ACTIVE' }]);
+    h.dbQuery.mockResolvedValue({});
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    await svc.advanceSetup(7, 'DISABLED', TENANT_A);
+    expect(verifySql()).toBeUndefined();
+  });
+});
+
+describe('IntegrationsService — update() cannot bypass activation verification', () => {
+  const updateCall = () =>
+    h.dbQuery.mock.calls.find((c) => /^UPDATE integrations SET/i.test(String(c[0]).trim()));
+  const verifyCall = () =>
+    h.dbQuery.mock.calls.find((c) => /FROM delivery_attempts/i.test(c[0] as string));
+  const DISABLED_ROW = {
+    id: 7,
+    tenant_id: 100,
+    status: 'DISABLED',
+    endpoint_url: 'https://hr.example/hook',
+    auth_type: 'ED25519',
+  };
+  const svcWithDetail = () => {
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    return svc;
+  };
+
+  it('PATCH status ACTIVE on a non-live integration without a verified delivery is rejected', async () => {
+    h.dbQuery.mockResolvedValueOnce([DISABLED_ROW]); // getRow
+    h.dbQuery.mockResolvedValueOnce([]); // no qualifying SUCCESS
+    await expect(svcWithDetail().update(7, { status: 'ACTIVE' } as any, TENANT_A)).rejects.toThrow(
+      /Test connection/,
+    );
+    expect(updateCall()).toBeUndefined();
+    expect(verifyCall()![0]).toMatch(/delivery_config_changed_at/);
+  });
+
+  it('PATCH status ACTIVE is allowed once a delivery succeeded after the last change', async () => {
+    h.dbQuery.mockResolvedValueOnce([DISABLED_ROW]);
+    h.dbQuery.mockResolvedValueOnce([{ ok: 1 }]);
+    h.dbQuery.mockResolvedValue({});
+    await svcWithDetail().update(7, { status: 'ACTIVE' } as any, TENANT_A);
+    expect(updateCall()![1]).toEqual(['ACTIVE', 7]);
+  });
+
+  it('activating in the same request as an endpoint change is rejected before any lookup', async () => {
+    h.dbQuery.mockResolvedValueOnce([DISABLED_ROW]);
+    await expect(
+      svcWithDetail().update(
+        7,
+        { status: 'ACTIVE', endpointUrl: 'https://other.example/x' } as any,
+        TENANT_A,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    expect(verifyCall()).toBeUndefined();
+    expect(updateCall()).toBeUndefined();
+  });
+
+  it('re-asserting ACTIVE on a live integration needs no verification', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ ...DISABLED_ROW, status: 'ACTIVE' }]);
+    h.dbQuery.mockResolvedValue({});
+    await svcWithDetail().update(7, { status: 'ACTIVE', name: 'x' } as any, TENANT_A);
+    expect(verifyCall()).toBeUndefined();
+  });
+
+  it('changing the endpoint of a live integration stamps delivery_config_changed_at and keeps delivering', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ ...DISABLED_ROW, status: 'ACTIVE' }]);
+    h.dbQuery.mockResolvedValue({});
+    const svc = svcWithDetail();
+    vi.spyOn(svc as any, 'runTestDelivery').mockResolvedValue({ success: true });
+    await svc.update(7, { endpointUrl: 'https://hr.example/v2' } as any, TENANT_A);
+    const upd = updateCall()!;
+    expect(upd[0]).toMatch(/delivery_config_changed_at = NOW\(6\)/);
+    expect(upd[0]).not.toMatch(/\bstatus = /);
+    expect(upd[1]).toEqual(['https://hr.example/v2', 7]);
+  });
+
+  it('changing the signing mode stamps it too; an unchanged endpoint does not', async () => {
+    h.dbQuery.mockResolvedValueOnce([DISABLED_ROW]);
+    h.dbQuery.mockResolvedValue({});
+    await svcWithDetail().update(7, { authType: 'HMAC_SHA256' } as any, TENANT_A);
+    expect(updateCall()![0]).toMatch(/delivery_config_changed_at/);
+
+    vi.clearAllMocks();
+    h.dbQuery.mockResolvedValueOnce([DISABLED_ROW]);
+    h.dbQuery.mockResolvedValue({});
+    await svcWithDetail().update(7, { endpointUrl: 'https://hr.example/hook' } as any, TENANT_A);
+    expect(updateCall()![0]).not.toMatch(/delivery_config_changed_at/);
+  });
+});
+
+describe('IntegrationsService — nothing goes live unverified (create + live endpoint edits)', () => {
+  const updateCall = () =>
+    h.dbQuery.mock.calls.find((c) => /^UPDATE integrations SET/i.test(String(c[0]).trim()));
+  const LIVE_ROW = {
+    id: 7,
+    tenant_id: 100,
+    status: 'ACTIVE',
+    endpoint_url: 'https://hr.example/hook',
+    auth_type: 'ED25519',
+  };
+  const svcWithProbe = (success: boolean, extra: Record<string, unknown> = {}) => {
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 7 });
+    const probe = vi
+      .spyOn(svc as any, 'runTestDelivery')
+      .mockResolvedValue({ success, httpStatus: success ? 200 : 401, ...extra });
+    return { svc, probe };
+  };
+
+  it('create defaults to PENDING (not delivered to) instead of ACTIVE', async () => {
+    h.dbQuery.mockResolvedValue({ insertId: 99 });
+    const svc = makeSvc();
+    vi.spyOn(svc as any, 'getDetail').mockResolvedValue({ id: 99 });
+    await svc.create({ name: 'W', endpointUrl: 'https://x' } as any, TENANT_A);
+    const insert = h.dbQuery.mock.calls.find((c) => /INSERT INTO integrations/i.test(c[0]))!;
+    expect(insert[1]).toContain('PENDING');
+    expect(insert[1]).not.toContain('ACTIVE');
+  });
+
+  it('create with status ACTIVE is rejected before any write', async () => {
+    await expect(
+      makeSvc().create({ name: 'W', endpointUrl: 'https://x', status: 'ACTIVE' } as any, TENANT_A),
+    ).rejects.toThrow(BadRequestException);
+    expect(h.dbQuery).not.toHaveBeenCalled();
+  });
+
+  it('a live endpoint change is probed with the NEW target and saved only on success', async () => {
+    h.dbQuery.mockResolvedValueOnce([LIVE_ROW]); // getRow
+    h.dbQuery.mockResolvedValue({});
+    const { svc, probe } = svcWithProbe(true);
+    await svc.update(7, { endpointUrl: 'https://hr.example/v2' } as any, TENANT_A);
+    expect(probe).toHaveBeenCalledWith(LIVE_ROW, {
+      endpointUrl: 'https://hr.example/v2',
+      authType: 'ED25519',
+    });
+    expect(updateCall()![0]).toMatch(/delivery_config_changed_at = NOW\(6\)/);
+  });
+
+  it('a failed probe rejects the edit and changes nothing (old endpoint keeps delivering)', async () => {
+    h.dbQuery.mockResolvedValueOnce([LIVE_ROW]);
+    h.dbQuery.mockResolvedValue({});
+    const { svc } = svcWithProbe(false);
+    await expect(
+      svc.update(7, { endpointUrl: 'https://wrong.example/x' } as any, TENANT_A),
+    ).rejects.toThrow(/HTTP 401.*Nothing was changed/);
+    expect(updateCall()).toBeUndefined();
+  });
+
+  it('a live signing-mode change is probed with the new mode', async () => {
+    h.dbQuery.mockResolvedValueOnce([LIVE_ROW]);
+    h.dbQuery.mockResolvedValue({});
+    const { svc, probe } = svcWithProbe(true);
+    await svc.update(7, { authType: 'HMAC_SHA256' } as any, TENANT_A);
+    expect(probe).toHaveBeenCalledWith(LIVE_ROW, {
+      endpointUrl: 'https://hr.example/hook',
+      authType: 'HMAC_SHA256',
+    });
+  });
+
+  it('no probe when the integration is not live, or is being stopped in the same edit', async () => {
+    h.dbQuery.mockResolvedValueOnce([{ ...LIVE_ROW, status: 'DISABLED' }]);
+    h.dbQuery.mockResolvedValue({});
+    const a = svcWithProbe(false);
+    await a.svc.update(7, { endpointUrl: 'https://hr.example/v2' } as any, TENANT_A);
+    expect(a.probe).not.toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    h.dbQuery.mockResolvedValueOnce([LIVE_ROW]);
+    h.dbQuery.mockResolvedValue({});
+    const b = svcWithProbe(false);
+    await b.svc.update(
+      7,
+      { endpointUrl: 'https://hr.example/v2', status: 'DISABLED' } as any,
+      TENANT_A,
+    );
+    expect(b.probe).not.toHaveBeenCalled();
+  });
+
+  it('no probe when the endpoint is unchanged', async () => {
+    h.dbQuery.mockResolvedValueOnce([LIVE_ROW]);
+    h.dbQuery.mockResolvedValue({});
+    const { svc, probe } = svcWithProbe(false);
+    await svc.update(7, { endpointUrl: 'https://hr.example/hook', name: 'n' } as any, TENANT_A);
+    expect(probe).not.toHaveBeenCalled();
   });
 });
 

@@ -16,6 +16,8 @@ import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import { RegistryService, type UpsertOrganizationDto } from './registry.service.js';
 import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
 import { type TenantContext } from '../auth/auth.types.js';
+import { UpsertOrganizationSchema } from './dto/registry.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 
 @ApiTags('Organizations')
 @Controller(['organizations', 'api/v1/organizations'])
@@ -40,7 +42,10 @@ export class OrganizationsController {
   @ApiOperation({ summary: 'Register a new organization' })
   @ApiResponse({ status: 201, description: 'Organization created' })
   @HttpCode(HttpStatus.CREATED)
-  public create(@Body() dto: UpsertOrganizationDto, @CurrentTenant() tenant: TenantContext) {
+  public create(
+    @Body(zodBody(UpsertOrganizationSchema)) dto: UpsertOrganizationDto,
+    @CurrentTenant() tenant: TenantContext,
+  ) {
     return this.registry.createOrganization(dto, tenant);
   }
 
@@ -49,7 +54,7 @@ export class OrganizationsController {
   @ApiOperation({ summary: 'Update an organization' })
   public update(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: UpsertOrganizationDto,
+    @Body(zodBody(UpsertOrganizationSchema)) dto: UpsertOrganizationDto,
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.registry.updateOrganization(id, dto, tenant);

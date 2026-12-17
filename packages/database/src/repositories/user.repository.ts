@@ -6,10 +6,9 @@ export class UserRepository {
   constructor(private readonly client: DatabaseClient) {}
 
   public async findById(id: number): Promise<UserEntity | null> {
-    const rows = await this.client.query<UserEntity[]>(
-      'SELECT * FROM users WHERE id = ? LIMIT 1',
-      [id],
-    );
+    const rows = await this.client.query<UserEntity[]>('SELECT * FROM users WHERE id = ? LIMIT 1', [
+      id,
+    ]);
     return rows[0] || null;
   }
 
@@ -23,6 +22,21 @@ export class UserRepository {
 
   public async list(): Promise<UserEntity[]> {
     return this.client.query<UserEntity[]>('SELECT * FROM users ORDER BY created_at DESC');
+  }
+
+  /**
+   * Users whose organization belongs to `tenantId`. Users carry no tenant_id, so
+   * membership is resolved through organizations.tenant_id — in SQL, so a
+   * tenant's list never loads the rest of the platform's users.
+   */
+  public async listByTenant(tenantId: number): Promise<UserEntity[]> {
+    return this.client.query<UserEntity[]>(
+      `SELECT u.* FROM users u
+       INNER JOIN organizations o ON o.id = u.organization_id
+       WHERE o.tenant_id = ?
+       ORDER BY u.created_at DESC`,
+      [tenantId],
+    );
   }
 
   public async create(dto: CreateUserDto): Promise<number> {
@@ -110,6 +124,26 @@ export class UserRepository {
        ORDER BY r.name ASC`,
       [userId],
     );
+  }
+
+  /** Roles for many users in ONE query (avoids a per-user N+1). Every id gets an entry. */
+  public async getRolesForUsers(userIds: number[]): Promise<Map<number, RoleEntity[]>> {
+    const out = new Map<number, RoleEntity[]>(userIds.map((id) => [id, []]));
+    const CHUNK = 1000; // keep each statement well under MySQL's placeholder limit
+    for (let i = 0; i < userIds.length; i += CHUNK) {
+      const ids = userIds.slice(i, i + CHUNK);
+      const rows = await this.client.query<Array<RoleEntity & { user_id: number }>>(
+        `SELECT ur.user_id, r.* FROM roles r
+         INNER JOIN user_roles ur ON ur.role_id = r.id
+         WHERE ur.user_id IN (${ids.map(() => '?').join(', ')})
+         ORDER BY r.name ASC`,
+        ids,
+      );
+      for (const { user_id, ...role } of rows) {
+        out.get(Number(user_id))?.push(role as RoleEntity);
+      }
+    }
+    return out;
   }
 
   public async setRoles(userId: number, roleIds: number[]): Promise<void> {

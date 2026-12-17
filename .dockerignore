@@ -1,0 +1,34 @@
+# Keep the Docker build context small and free of host artifacts/secrets.
+# The Dockerfiles install deps fresh and build inside the image.
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+coverage
+*.lcov
+
+# Secrets & local env — never ship to the build daemon or image.
+.env
+.env.*
+!.env.example
+
+# VCS / IDE / OS
+.git
+.gitignore
+.idea
+.vscode
+*.log
+.DS_Store
+Thumbs.db
+
+# Licensed Suprema SDK material (must not be committed or imaged).
+vendor
+deploy/suprema-gateway/bin
+deploy/suprema-gateway/cert
+
+# Docs & non-build assets
+docs
+prompts
+sample-data
+*.md
+!README.md

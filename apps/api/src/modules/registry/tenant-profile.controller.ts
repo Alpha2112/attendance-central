@@ -1,6 +1,8 @@
 import { Controller, Get, Patch, Body, Inject } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { RegistryService } from './registry.service.js';
+import { TenantProfileUpdateSchema } from './dto/registry.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
 import { type TenantContext } from '../auth/auth.types.js';
 
@@ -26,7 +28,7 @@ export class TenantProfileController {
   @RequirePermissions('organizations.edit')
   @ApiOperation({ summary: "Update the caller's own tenant name / contact email" })
   public updateProfile(
-    @Body() dto: { name?: string; contactEmail?: string | null },
+    @Body(zodBody(TenantProfileUpdateSchema)) dto: { name?: string; contactEmail?: string | null },
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.registry.updateTenantProfile(tenant, dto);

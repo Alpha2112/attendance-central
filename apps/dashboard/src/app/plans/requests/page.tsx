@@ -26,7 +26,7 @@ const STATUS_TONE: Record<string, string> = {
   MORE_INFO: 'bg-blue-500/10 text-blue-600 border-blue-500/30',
   INFO_SUBMITTED: 'bg-violet-500/10 text-violet-600 border-violet-500/30',
   APPROVED: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30',
-  REJECTED: 'bg-rose-500/10 text-rose-600 border-rose-500/30',
+  REJECTED: 'bg-danger-500/10 text-danger-600 border-danger-500/30',
   WITHDRAWN: 'bg-muted text-muted-foreground border-border',
   CANCELLED: 'bg-muted text-muted-foreground border-border',
 };
@@ -373,7 +373,7 @@ function ReviewDrawer({
             </div>
           )}
 
-          {error && <p className="text-xs text-rose-500">{error}</p>}
+          {error && <p className="text-xs text-danger-500">{error}</p>}
         </div>
 
         {open && (
@@ -390,7 +390,7 @@ function ReviewDrawer({
               <Button
                 size="sm"
                 variant="outline"
-                className="flex-1 border-rose-500/40 font-semibold text-rose-600 hover:bg-rose-500/10"
+                className="flex-1 border-danger-500/40 font-semibold text-danger-600 hover:bg-danger-500/10"
                 disabled={!!busy}
                 onClick={() => void act('reject')}
               >

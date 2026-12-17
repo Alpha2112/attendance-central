@@ -54,7 +54,8 @@ export class AttendanceLogRepository {
       dto.receivedAt,
       dto.punchType,
       dto.verificationType,
-      dto.clockOffsetSeconds || null,
+      // ?? not ||: an exact 0 s offset (clock in sync) is a real measurement.
+      dto.clockOffsetSeconds ?? null,
       dto.source || 'PUSH',
       dto.syncMode || 'AUTOMATIC',
       dto.syncJobId ?? null,

@@ -17,6 +17,8 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../co
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { useAuth } from '@/lib/auth';
+import { useEntitlements } from '@/lib/entitlements';
+import { RestrictionNotice } from '@/components/feature-gate';
 import { StatTile } from '@/components/stat-tile';
 
 interface DeviceItem {
@@ -211,6 +213,8 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      <SubscriptionStatusNotice />
+
       <DashboardSummaryPanel />
 
       {/* KPI cards — compact, all in one row on desktop; only those permitted */}
@@ -396,7 +400,7 @@ export default function DashboardPage() {
                           variant="outline"
                           className={`text-[10px] font-semibold ${
                             p.punchType === 'OUT'
-                              ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                              ? 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30'
                               : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
                           }`}
                         >
@@ -427,6 +431,42 @@ export default function DashboardPage() {
       )}
     </div>
   );
+}
+
+/**
+ * Prominent subscription-state surface on the entry point. Shows a renew prompt
+ * when the tenant's subscription has expired (reads still work, writes are
+ * blocked by the backend) and a trial countdown while on trial. Driven by the
+ * shared entitlements context, so it reflects the active workspace's plan and
+ * stays silent for platform admins and grandfathered (no-plan) tenants.
+ */
+function SubscriptionStatusNotice() {
+  const { entitlements, loaded, isActive } = useEntitlements();
+  if (!loaded || !entitlements || !entitlements.hasSubscription) return null;
+
+  if (!isActive) {
+    return <RestrictionNotice kind="expired" className="text-left" />;
+  }
+
+  // Trial countdown (informational, non-blocking).
+  if (entitlements.status === 'TRIAL' && entitlements.trialEndsAt) {
+    const days = Math.ceil((new Date(entitlements.trialEndsAt).getTime() - Date.now()) / 86400000);
+    if (days >= 0) {
+      return (
+        <div className="rounded-lg border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs text-foreground flex items-center justify-between gap-3">
+          <span>
+            You’re on a free trial of{' '}
+            <strong>{entitlements.planName ?? entitlements.planCode}</strong>
+            {` — ${days} day${days === 1 ? '' : 's'} left.`}
+          </span>
+          <Link href="/billing" className="font-semibold text-primary hover:underline shrink-0">
+            Choose a plan
+          </Link>
+        </div>
+      );
+    }
+  }
+  return null;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -485,13 +525,13 @@ function DashboardSummaryPanel() {
       <div key={label} className="py-1">
         <div className="flex justify-between text-[11px] mb-0.5">
           <span className="text-muted-foreground">{label}</span>
-          <span className={over ? 'text-rose-500 font-semibold' : 'text-foreground'}>
+          <span className={over ? 'text-danger-500 font-semibold' : 'text-foreground'}>
             {used} / {max == null ? '\u221e' : max}
           </span>
         </div>
         <div className="h-1.5 rounded-full bg-muted overflow-hidden">
           <div
-            className={`h-full ${over ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
+            className={`h-full ${over ? 'bg-danger-500' : pct >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
             style={{ width: `${max == null ? 0 : pct}%` }}
           />
         </div>

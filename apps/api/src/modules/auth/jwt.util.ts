@@ -8,6 +8,13 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 export interface JwtPayload {
   sub: number; // user id
   email: string;
+  /**
+   * Workspace the session was opened for through a handoff ticket:
+   * 'admin' or 'tenant:<subdomain>'. Absent on a password sign-in.
+   */
+  ws?: string;
+  /** True when the session passed two-step verification. */
+  mfa?: boolean;
   iat: number;
   exp: number;
 }
@@ -29,7 +36,7 @@ function sign(input: string, secret: string): string {
 }
 
 export function signJwt(
-  payload: { sub: number; email: string },
+  payload: { sub: number; email: string; ws?: string | null; mfa?: boolean },
   secret: string,
   expiresInSeconds: number,
 ): string {
@@ -37,6 +44,8 @@ export function signJwt(
   const full: JwtPayload = {
     sub: payload.sub,
     email: payload.email,
+    ...(payload.ws ? { ws: payload.ws } : {}),
+    ...(payload.mfa ? { mfa: true } : {}),
     iat: now,
     exp: now + expiresInSeconds,
   };

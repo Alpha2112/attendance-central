@@ -24,7 +24,28 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Lock,
 } from 'lucide-react';
+import { useEntitlements, SUSPENDED_LOCK_TITLE } from '@/lib/entitlements';
+import {
+  FeatureLock,
+  RestrictionNotice,
+  restrictionFromError,
+  type Restriction,
+} from '@/components/feature-gate';
+
+/** Reads a failed response into a decoded plan restriction + a display message. */
+async function readApiError(
+  res: Response,
+  fallback: string,
+): Promise<{ restriction: Restriction | null; message: string }> {
+  const body = await res.json().catch(() => null);
+  const restriction = restrictionFromError(body);
+  return {
+    restriction,
+    message: restriction?.message ?? body?.error?.message ?? body?.message ?? fallback,
+  };
+}
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Can } from '@/components/can';
 import { useAuth } from '@/lib/auth';
@@ -130,7 +151,15 @@ const makeGroup = (): CredentialGroup => ({
 });
 
 export default function MappingsPage() {
-  const { user } = useAuth();
+  const { user, can } = useAuth();
+  const ent = useEntitlements();
+  // Mapping is core on every plan, but writes need an active subscription. A
+  // platform admin in a workspace may still act (the API allows + audits it).
+  const writesBlocked = !ent.isActive && !ent.isPlatform;
+  const expiredTitle = ent.isSuspended
+    ? SUSPENDED_LOCK_TITLE
+    : 'Your subscription has expired — renew to change mappings';
+  const [modalRestriction, setModalRestriction] = useState<Restriction | null>(null);
   // Label the header with the active workspace rather than a hardcoded org.
   const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'WORKSPACE';
   const [mappings, setMappings] = useState<MappingItem[]>([]);
@@ -292,6 +321,7 @@ export default function MappingsPage() {
     // Start with a single empty credential — no terminal pre-selected.
     setCredGroups([makeGroup()]);
     setModalError(null);
+    setModalRestriction(null);
     setIsModalOpen(true);
   };
 
@@ -329,6 +359,7 @@ export default function MappingsPage() {
     setFormCardNo(m.cardNo || '');
     setFormStatus(m.status);
     setModalError(null);
+    setModalRestriction(null);
     setIsModalOpen(true);
   };
 
@@ -355,6 +386,7 @@ export default function MappingsPage() {
       },
     ]);
     setModalError(null);
+    setModalRestriction(null);
     setIsModalOpen(true);
     showToast(`📋 Copied credential for [${m.employeeName}] — pick terminal(s)`);
   };
@@ -374,7 +406,8 @@ export default function MappingsPage() {
         );
         showToast(`Mapping for [${m.externalEmployeeId}] is now ${nextStatus}`);
       } else {
-        showToast('Failed to update mapping status', 'error');
+        const { message } = await readApiError(res, 'Failed to update mapping status');
+        showToast(`❌ ${message}`, 'error');
       }
     } catch {
       showToast('Error connecting to backend API', 'error');
@@ -393,17 +426,19 @@ export default function MappingsPage() {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ status: nextStatus }),
-          }).then((r) => r.ok),
+          }),
         ),
       );
-      const ok = results.filter(Boolean).length;
-      setMappings((prev) =>
-        prev.map((item) => (ids.has(item.id) ? { ...item, status: nextStatus } : item)),
-      );
+      const ok = results.filter((r) => r.ok).length;
       if (ok === targets.length) {
+        setMappings((prev) =>
+          prev.map((item) => (ids.has(item.id) ? { ...item, status: nextStatus } : item)),
+        );
         showToast(`${ok} terminal(s) set ${nextStatus}`);
       } else {
-        showToast(`${ok}/${targets.length} updated — some failed`, 'error');
+        const firstBad = results.find((r) => !r.ok)!;
+        const { message } = await readApiError(firstBad, 'Some updates failed');
+        showToast(`${ok}/${targets.length} updated — ${message}`, 'error');
         await fetchMappings();
       }
     } catch {
@@ -416,6 +451,7 @@ export default function MappingsPage() {
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError(null);
+    setModalRestriction(null);
 
     if (!formExternalId.trim()) {
       setModalError('HRMS External ID is required.');
@@ -450,15 +486,15 @@ export default function MappingsPage() {
             status: formStatus,
           }),
         });
-        const result = await res.json();
         if (res.ok) {
           await fetchMappings();
           setIsModalOpen(false);
           showToast(`✔ Mapping for [${formExternalId}] updated successfully!`);
         } else {
-          const errorMsg = result?.error?.message || result?.message || 'Failed to update mapping';
-          setModalError(errorMsg);
-          showToast(`❌ ${errorMsg}`, 'error');
+          const { restriction, message } = await readApiError(res, 'Failed to update mapping');
+          if (restriction) setModalRestriction(restriction);
+          else setModalError(message);
+          showToast(`❌ ${message}`, 'error');
         }
       } catch (err: unknown) {
         const errorMsg = err instanceof Error ? err.message : 'Network error saving mapping';
@@ -485,6 +521,7 @@ export default function MappingsPage() {
       g.deviceIds.map((deviceId) => ({
         externalEmployeeId: formExternalId.trim(),
         employeeName: formEmployeeName.trim() || undefined,
+        department: departmentLabel || undefined,
         organizationId: formOrganizationId ? Number(formOrganizationId) : undefined,
         vendorUserId: g.vendorUserId.trim(),
         cardNo: g.cardNo.trim() || undefined,
@@ -493,44 +530,97 @@ export default function MappingsPage() {
       })),
     );
 
-    setIsSubmitting(true);
-    try {
-      const res = await fetch('/api/mappings/bulk/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rows }),
-      });
-      const result = await res.json();
-      if (res.ok) {
-        await fetchMappings();
-        const s = result?.summary ?? {};
-        const saved = (s.imported ?? 0) + (s.updated ?? 0);
-        const notSaved = (s.skipped ?? 0) + (s.failed ?? 0);
-        if (notSaved > 0) {
-          const firstBad = (result?.results ?? []).find(
-            (r: { status: string; message: string }) =>
-              r.status === 'skipped' || r.status === 'failed',
-          );
-          setModalError(
-            `${saved} mapping(s) saved, ${notSaved} skipped${firstBad ? `: ${firstBad.message}` : ''}`,
-          );
-          showToast(`Saved ${saved}, ${notSaved} skipped`, 'error');
-        } else {
-          setIsModalOpen(false);
-          showToast(`✔ ${saved} mapping(s) created for [${formExternalId}]`);
-        }
-      } else {
-        const errorMsg = result?.error?.message || result?.message || 'Failed to save mappings';
-        setModalError(errorMsg);
-        showToast(`❌ ${errorMsg}`, 'error');
+    // One employee maps to each terminal at most once (the single-mapping API
+    // upserts, so a repeated terminal would silently overwrite the first).
+    const seenDevices = new Set<number>();
+    for (const r of rows) {
+      if (seenDevices.has(r.deviceId)) {
+        const dev = devices.find((d) => d.id === r.deviceId);
+        setModalError(
+          `Terminal ${dev?.device_code ?? r.deviceId} is selected in more than one credential — each terminal can only appear once.`,
+        );
+        return;
       }
-    } catch (err: unknown) {
-      const errorMsg = err instanceof Error ? err.message : 'Network error saving mappings';
-      setModalError(errorMsg);
-      showToast(`❌ ${errorMsg}`, 'error');
+      seenDevices.add(r.deviceId);
+    }
+
+    // Saved one terminal at a time through the single-mapping endpoint, which is
+    // core on every plan (the bulk endpoint is the paid CSV wizard).
+    setIsSubmitting(true);
+    // Which (credential, terminal) pairs reached the server. Each save is its own
+    // request, so a failure part-way (validation, plan, or network) can leave
+    // some saved — those are dropped from the form below so that pressing Save
+    // again retries ONLY the terminals that didn't save (the API upserts, so a
+    // repeat would be harmless anyway, but this keeps the form honest).
+    const savedPairs = new Set<string>();
+    const pairKey = (vendorUserId: string, deviceId: number) => `${vendorUserId}::${deviceId}`;
+    let hitRestriction = false;
+    const failures: string[] = [];
+    try {
+      for (const row of rows) {
+        const dev = devices.find((d) => d.id === row.deviceId);
+        const label = dev?.device_code ?? `terminal ${row.deviceId}`;
+        let res: Response;
+        try {
+          res = await fetch('/api/mappings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(row),
+          });
+        } catch {
+          // Network failure: this row (and the rest, unsent) are not saved.
+          failures.push(`${label}: network error — not saved`);
+          break;
+        }
+        if (res.ok) {
+          savedPairs.add(pairKey(row.vendorUserId, row.deviceId));
+          continue;
+        }
+        const { restriction, message } = await readApiError(res, 'Failed to save mapping');
+        if (restriction) {
+          // A plan restriction applies to every remaining row — stop here.
+          setModalRestriction(restriction);
+          hitRestriction = true;
+          failures.push(message);
+          break;
+        }
+        failures.push(`${label}: ${message}`);
+      }
     } finally {
       setIsSubmitting(false);
     }
+
+    const saved = savedPairs.size;
+    if (saved > 0) await fetchMappings();
+    if (failures.length === 0) {
+      setIsModalOpen(false);
+      showToast(`✔ ${saved} mapping(s) saved for [${formExternalId}]`);
+      return;
+    }
+
+    const notSaved = rows.length - saved;
+    if (saved > 0) {
+      // Keep only what still needs saving; drop credentials that fully saved.
+      setCredGroups((groups) =>
+        groups
+          .map((g) => ({
+            ...g,
+            deviceIds: g.deviceIds.filter(
+              (id) => !savedPairs.has(pairKey(g.vendorUserId.trim(), id)),
+            ),
+          }))
+          .filter((g) => g.deviceIds.length > 0),
+      );
+    }
+    // The restriction notice carries its own message; summarise anything else.
+    if (!hitRestriction || saved > 0) {
+      setModalError(
+        saved > 0
+          ? `${saved} saved, ${notSaved} not saved — ${failures[0]}. The form now lists only the terminal(s) that weren't saved; fix and save again.`
+          : `Nothing saved — ${failures[0]}`,
+      );
+    }
+    showToast(`Saved ${saved}, ${notSaved} not saved`, 'error');
   };
 
   // Delete / Unmap employee
@@ -543,7 +633,8 @@ export default function MappingsPage() {
         showToast('Employee identity mapping deleted successfully');
         setDeleteConfirmId(null);
       } else {
-        showToast('Failed to delete mapping', 'error');
+        const { message } = await readApiError(res, 'Failed to delete mapping');
+        showToast(`❌ ${message}`, 'error');
       }
     } catch {
       showToast('Error deleting mapping', 'error');
@@ -659,13 +750,13 @@ export default function MappingsPage() {
           className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 animate-in slide-in-from-top-4 duration-200 text-xs font-medium border ${
             toastMessage.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              : 'bg-danger-950/90 border-danger-500/50 text-danger-200'
           }`}
         >
           {toastMessage.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
+            <AlertCircle className="h-4 w-4 text-danger-400 shrink-0" />
           )}
           <span>{toastMessage.text}</span>
         </div>
@@ -707,18 +798,31 @@ export default function MappingsPage() {
             {isRefreshing ? 'Refreshing...' : 'Refresh Mappings'}
           </Button>
 
+          {/* Bulk Import is the paid CSV wizard — locked (not hidden) when the
+              plan lacks bulk_import; the wizard page explains why. */}
           <Can perm="mappings.bulk_import">
             <Button variant="outline" size="sm" className="font-medium" asChild>
               <Link href="/mappings/import">
                 <FileSpreadsheet className="h-4 w-4 mr-1.5" />
                 Bulk Import
+                <FeatureLock feature="bulk_import" className="ml-1.5" />
               </Link>
             </Button>
           </Can>
 
           <Can perm="mappings.create">
-            <Button size="sm" className="font-semibold shadow-xs" onClick={handleOpenCreate}>
-              <Plus className="h-4 w-4 mr-1.5" />
+            <Button
+              size="sm"
+              className="font-semibold shadow-xs"
+              onClick={handleOpenCreate}
+              disabled={writesBlocked}
+              title={writesBlocked ? expiredTitle : undefined}
+            >
+              {writesBlocked ? (
+                <Lock className="h-4 w-4 mr-1.5" />
+              ) : (
+                <Plus className="h-4 w-4 mr-1.5" />
+              )}
               Map Employee
             </Button>
           </Can>
@@ -1005,6 +1109,7 @@ export default function MappingsPage() {
                               <Can perm="mappings.create">
                                 <DropdownMenuItem
                                   className="gap-2.5 font-medium cursor-pointer"
+                                  disabled={writesBlocked}
                                   onClick={() => handleDuplicate(group.items[0]!)}
                                 >
                                   <Plus className="h-3.5 w-3.5 text-muted-foreground" />
@@ -1020,21 +1125,27 @@ export default function MappingsPage() {
                                 <ChevronsUpDown className="h-3.5 w-3.5 text-muted-foreground" />
                                 <span>Show terminals</span>
                               </DropdownMenuItem>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                className="gap-2.5 font-medium cursor-pointer"
-                                onClick={() => handleSetGroupStatus(group.items, 'ACTIVE')}
-                              >
-                                <ToggleRight className="h-3.5 w-3.5 text-emerald-400" />
-                                <span>Activate all</span>
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                className="gap-2.5 font-medium cursor-pointer"
-                                onClick={() => handleSetGroupStatus(group.items, 'INACTIVE')}
-                              >
-                                <ToggleLeft className="h-3.5 w-3.5 text-amber-400" />
-                                <span>Deactivate all</span>
-                              </DropdownMenuItem>
+                              {can('mappings.edit') && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    className="gap-2.5 font-medium cursor-pointer"
+                                    disabled={writesBlocked}
+                                    onClick={() => handleSetGroupStatus(group.items, 'ACTIVE')}
+                                  >
+                                    <ToggleRight className="h-3.5 w-3.5 text-emerald-400" />
+                                    <span>Activate all</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    className="gap-2.5 font-medium cursor-pointer"
+                                    disabled={writesBlocked}
+                                    onClick={() => handleSetGroupStatus(group.items, 'INACTIVE')}
+                                  >
+                                    <ToggleLeft className="h-3.5 w-3.5 text-amber-400" />
+                                    <span>Deactivate all</span>
+                                  </DropdownMenuItem>
+                                </>
+                              )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </TableCell>
@@ -1079,8 +1190,15 @@ export default function MappingsPage() {
                               <button
                                 type="button"
                                 onClick={() => handleToggleStatus(m)}
-                                className="cursor-pointer group flex items-center gap-1.5 focus:outline-none"
-                                title="Click to toggle status"
+                                disabled={!can('mappings.edit') || writesBlocked}
+                                className="cursor-pointer group flex items-center gap-1.5 focus:outline-none disabled:cursor-default"
+                                title={
+                                  !can('mappings.edit')
+                                    ? undefined
+                                    : writesBlocked
+                                      ? expiredTitle
+                                      : 'Click to toggle status'
+                                }
                               >
                                 {m.status === 'ACTIVE' ? (
                                   <>
@@ -1116,44 +1234,66 @@ export default function MappingsPage() {
                                     </Button>
                                   </DropdownMenuTrigger>
                                   <DropdownMenuContent align="end" className="w-44">
-                                    <DropdownMenuItem
-                                      className="gap-2.5 font-medium cursor-pointer"
-                                      onClick={() => handleOpenEdit(m)}
-                                    >
-                                      <Edit2 className="h-3.5 w-3.5 text-muted-foreground" />
-                                      <span>Edit Mapping</span>
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      className="gap-2.5 font-medium cursor-pointer"
-                                      onClick={() => handleDuplicate(m)}
-                                    >
-                                      <Copy className="h-3.5 w-3.5 text-muted-foreground" />
-                                      <span>Make a copy</span>
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      className="gap-2.5 font-medium cursor-pointer"
-                                      onClick={() => handleToggleStatus(m)}
-                                    >
-                                      {m.status === 'ACTIVE' ? (
-                                        <>
-                                          <ToggleLeft className="h-3.5 w-3.5 text-amber-400" />
-                                          <span>Deactivate</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <ToggleRight className="h-3.5 w-3.5 text-emerald-400" />
-                                          <span>Activate</span>
-                                        </>
-                                      )}
-                                    </DropdownMenuItem>
-                                    <DropdownMenuSeparator />
-                                    <DropdownMenuItem
-                                      className="gap-2.5 font-medium text-rose-400 focus:text-rose-300 focus:bg-rose-500/15 cursor-pointer"
-                                      onClick={() => setDeleteConfirmId(m.id)}
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5 text-rose-400" />
-                                      <span>Delete Mapping</span>
-                                    </DropdownMenuItem>
+                                    {can('mappings.edit') && (
+                                      <DropdownMenuItem
+                                        className="gap-2.5 font-medium cursor-pointer"
+                                        disabled={writesBlocked}
+                                        onClick={() => handleOpenEdit(m)}
+                                      >
+                                        <Edit2 className="h-3.5 w-3.5 text-muted-foreground" />
+                                        <span>Edit Mapping</span>
+                                      </DropdownMenuItem>
+                                    )}
+                                    {can('mappings.create') && (
+                                      <DropdownMenuItem
+                                        className="gap-2.5 font-medium cursor-pointer"
+                                        disabled={writesBlocked}
+                                        onClick={() => handleDuplicate(m)}
+                                      >
+                                        <Copy className="h-3.5 w-3.5 text-muted-foreground" />
+                                        <span>Make a copy</span>
+                                      </DropdownMenuItem>
+                                    )}
+                                    {can('mappings.edit') && (
+                                      <DropdownMenuItem
+                                        className="gap-2.5 font-medium cursor-pointer"
+                                        disabled={writesBlocked}
+                                        onClick={() => handleToggleStatus(m)}
+                                      >
+                                        {m.status === 'ACTIVE' ? (
+                                          <>
+                                            <ToggleLeft className="h-3.5 w-3.5 text-amber-400" />
+                                            <span>Deactivate</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <ToggleRight className="h-3.5 w-3.5 text-emerald-400" />
+                                            <span>Activate</span>
+                                          </>
+                                        )}
+                                      </DropdownMenuItem>
+                                    )}
+                                    {can('mappings.delete') && (
+                                      <>
+                                        <DropdownMenuSeparator />
+                                        <DropdownMenuItem
+                                          className="gap-2.5 font-medium text-danger-600 dark:text-danger-400 focus:text-danger-700 dark:focus:text-danger-300 focus:bg-danger-500/15 cursor-pointer"
+                                          disabled={writesBlocked}
+                                          onClick={() => setDeleteConfirmId(m.id)}
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5 text-danger-400" />
+                                          <span>Delete Mapping</span>
+                                        </DropdownMenuItem>
+                                      </>
+                                    )}
+                                    {writesBlocked && (
+                                      <div className="px-2 py-1.5 text-[10px] text-muted-foreground flex items-center gap-1">
+                                        <Lock className="h-3 w-3" />{' '}
+                                        {ent.isSuspended
+                                          ? 'Workspace suspended — changes are paused'
+                                          : 'Subscription expired — renew to make changes'}
+                                      </div>
+                                    )}
                                   </DropdownMenuContent>
                                 </DropdownMenu>
                               </div>
@@ -1225,7 +1365,7 @@ export default function MappingsPage() {
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="text-[11px] text-muted-foreground mb-1 block">
-                        HRMS External ID <span className="text-rose-500 font-bold">*</span>
+                        HRMS External ID <span className="text-danger-500 font-bold">*</span>
                       </label>
                       <Input
                         required
@@ -1237,7 +1377,7 @@ export default function MappingsPage() {
                     </div>
                     <div>
                       <label className="text-[11px] text-muted-foreground mb-1 block">
-                        Full Name <span className="text-rose-500 font-bold">*</span>
+                        Full Name <span className="text-danger-500 font-bold">*</span>
                       </label>
                       <Input
                         required
@@ -1302,7 +1442,7 @@ export default function MappingsPage() {
                       <div>
                         <label className="text-[11px] text-muted-foreground mb-1 block">
                           Target Hardware Terminal{' '}
-                          <span className="text-rose-500 font-bold">*</span>
+                          <span className="text-danger-500 font-bold">*</span>
                         </label>
                         <select
                           value={formDeviceId}
@@ -1326,7 +1466,7 @@ export default function MappingsPage() {
                         <div>
                           <label className="text-[11px] text-muted-foreground mb-1 block">
                             Biometric Vendor User ID{' '}
-                            <span className="text-rose-500 font-bold">*</span>
+                            <span className="text-danger-500 font-bold">*</span>
                           </label>
                           <Input
                             required
@@ -1355,7 +1495,7 @@ export default function MappingsPage() {
                       <div className="flex items-center justify-between">
                         <label className="text-[11px] text-muted-foreground">
                           Credentials &amp; Terminals{' '}
-                          <span className="text-rose-500 font-bold">*</span>
+                          <span className="text-danger-500 font-bold">*</span>
                         </label>
                         <span className="text-[10px] text-muted-foreground">
                           {totalMappingsToCreate} mapping(s) will be created
@@ -1370,7 +1510,7 @@ export default function MappingsPage() {
                           <div className="flex items-start gap-2">
                             <div className="flex-1">
                               <label className="text-[10px] text-muted-foreground mb-0.5 block">
-                                Biometric Vendor User ID <span className="text-rose-500">*</span>
+                                Biometric Vendor User ID <span className="text-danger-500">*</span>
                               </label>
                               <Input
                                 value={g.vendorUserId}
@@ -1397,7 +1537,7 @@ export default function MappingsPage() {
                                 type="button"
                                 onClick={() => removeGroup(g.key)}
                                 title="Remove this credential"
-                                className="mt-5 p-1.5 rounded-md text-rose-500 hover:bg-rose-500/10"
+                                className="mt-5 p-1.5 rounded-md text-danger-500 hover:bg-danger-500/10"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -1408,7 +1548,7 @@ export default function MappingsPage() {
                             <div className="flex items-center justify-between mb-1">
                               <label className="text-[10px] text-muted-foreground">
                                 Terminals using this vendor ID{' '}
-                                <span className="text-rose-500">*</span>
+                                <span className="text-danger-500">*</span>
                               </label>
                               <div className="flex items-center gap-2">
                                 <button
@@ -1517,7 +1657,7 @@ export default function MappingsPage() {
 
                   <div>
                     <label className="text-[11px] text-muted-foreground mb-1 block">
-                      Mapping Status <span className="text-rose-500 font-bold">*</span>
+                      Mapping Status <span className="text-danger-500 font-bold">*</span>
                     </label>
                     <div className="grid grid-cols-2 gap-2">
                       <button
@@ -1549,9 +1689,17 @@ export default function MappingsPage() {
 
               {/* Sticky footer: error banner + actions (outside the scroll area) */}
               <div className="border-t border-border/60 bg-muted/20 p-3 space-y-3 shrink-0">
+                {modalRestriction && (
+                  <RestrictionNotice
+                    kind={modalRestriction.kind}
+                    feature={modalRestriction.feature}
+                    message={modalRestriction.message}
+                    className="p-4"
+                  />
+                )}
                 {modalError && (
-                  <div className="p-2.5 rounded-lg border border-rose-500/50 bg-rose-950/50 text-rose-200 text-xs flex items-center gap-2.5 animate-in fade-in">
-                    <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
+                  <div className="p-2.5 rounded-lg border border-danger-500/50 bg-danger-950/50 text-danger-200 text-xs flex items-center gap-2.5 animate-in fade-in">
+                    <AlertCircle className="h-4 w-4 text-danger-400 shrink-0" />
                     <span className="font-medium">{modalError}</span>
                   </div>
                 )}
@@ -1593,7 +1741,7 @@ export default function MappingsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-in fade-in duration-200">
           <div className="w-full max-w-sm bg-card border border-border/80 rounded-xl shadow-2xl p-5 space-y-4">
             <div className="flex items-center gap-3">
-              <div className="p-2.5 rounded-full bg-rose-950/50 border border-rose-500/30 text-rose-400">
+              <div className="p-2.5 rounded-full bg-danger-950/50 border border-danger-500/30 text-danger-400">
                 <Trash2 className="h-5 w-5" />
               </div>
               <div>

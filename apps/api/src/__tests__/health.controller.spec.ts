@@ -16,6 +16,7 @@ describe('HealthController', () => {
   beforeEach(() => {
     dbHealth = {
       checkHealth: vi.fn().mockResolvedValue({ status: 'up', latencyMs: 2 }),
+      checkSchema: vi.fn().mockResolvedValue({ status: 'up', required: '033_x.sql' }),
     } as unknown as DatabaseHealthIndicator;
 
     redisHealth = {
@@ -74,6 +75,29 @@ describe('HealthController', () => {
     expect(replyMock.send).toHaveBeenCalledWith(
       expect.objectContaining({
         status: 'degraded',
+      }),
+    );
+  });
+
+  it('should return 503 when the database schema is behind this build', async () => {
+    vi.spyOn(dbHealth, 'checkSchema').mockResolvedValue({
+      status: 'down',
+      required: '033_x.sql',
+      error: 'Database schema is behind this build',
+    });
+    const replyMock = {
+      status: vi.fn().mockReturnThis(),
+      send: vi.fn().mockReturnThis(),
+    } as unknown as FastifyReply;
+
+    await controller.getReadiness(replyMock);
+    expect(replyMock.status).toHaveBeenCalledWith(503);
+    expect(replyMock.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'degraded',
+        dependencies: expect.objectContaining({
+          schema: expect.objectContaining({ status: 'down' }),
+        }),
       }),
     );
   });

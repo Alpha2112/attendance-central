@@ -24,6 +24,15 @@ import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Can } from '@/components/can';
 import {
+  AdminOverrideNotice,
+  FeatureLock,
+  RestrictionNotice,
+  restrictionFromError,
+  useFeatureAccess,
+} from '@/components/feature-gate';
+import { WebhookDeliveryBanner } from '@/components/webhook-delivery-banner';
+import { useEntitlements } from '@/lib/entitlements';
+import {
   Table,
   TableBody,
   TableCell,
@@ -71,6 +80,7 @@ interface Receiver {
   name: string;
   endpointUrl: string;
   status: string;
+  setupStatus?: string;
 }
 interface AttemptDetail {
   id: number;
@@ -132,9 +142,19 @@ function downloadCsv(filename: string, content: string): void {
 // ----------------------------- Component -----------------------------
 
 export default function RecoveryPage() {
+  // Viewing delivery history is always available (lock, don't hide). Resending
+  // needs Punch Log Recovery AND live webhook delivery (the server enforces both);
+  // a platform admin may proceed, audited as an override.
+  const recoveryAccess = useFeatureAccess('punch_log_recovery');
+  const webhookAccess = useFeatureAccess('webhooks');
+  const { refresh: refreshEntitlements } = useEntitlements();
+  const resendLocked = recoveryAccess.restricted || webhookAccess.restricted;
+  const resendLockReason = recoveryAccess.reason || webhookAccess.reason;
   const [stats, setStats] = useState<DeliveryStats | null>(null);
   const [items, setItems] = useState<DeliveryRecord[]>([]);
   const [total, setTotal] = useState(0);
+  // Keyset pagination cursor (DB-1): id to fetch the next (older) page, null = no more.
+  const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [receivers, setReceivers] = useState<Receiver[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -185,6 +205,16 @@ export default function RecoveryPage() {
     setTimeout(() => setToast(null), 4000);
   };
 
+  // Deep link from /punches ("Resend webhook"): /recovery?search=<fingerprint>
+  // opens that punch's delivery across every status. Read once on mount.
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search).get('search');
+    if (q) {
+      setSearch(q);
+      setStatus('all');
+    }
+  }, []);
+
   // Debounce search
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(search.trim()), 350);
@@ -192,7 +222,7 @@ export default function RecoveryPage() {
   }, [search]);
 
   const buildParams = useCallback(
-    (offset: number) => {
+    (cursor?: number | null) => {
       const p = new URLSearchParams();
       if (status !== 'all') p.set('status', status);
       if (debouncedSearch) p.set('search', debouncedSearch);
@@ -201,7 +231,9 @@ export default function RecoveryPage() {
       if (from) p.set('from', from);
       if (to) p.set('to', to);
       p.set('limit', String(PAGE));
-      p.set('offset', String(offset));
+      // Keyset: only the "load more" (append) path passes a cursor; the first page
+      // sends none and the server returns the newest records + the next cursor.
+      if (cursor != null) p.set('cursorId', String(cursor));
       return p.toString();
     },
     [status, debouncedSearch, integrationId, method, from, to],
@@ -224,14 +256,19 @@ export default function RecoveryPage() {
       if (append) setLoadingMore(true);
       else setLoading(true);
       try {
-        const offset = append ? items.length : 0;
-        const res = await fetch(`/api/recovery/deliveries?${buildParams(offset)}`, {
+        const cursor = append ? nextCursor : null;
+        const res = await fetch(`/api/recovery/deliveries?${buildParams(cursor)}`, {
           cache: 'no-store',
         });
         if (res.ok) {
-          const data = (await res.json()) as { items: DeliveryRecord[]; total: number };
+          const data = (await res.json()) as {
+            items: DeliveryRecord[];
+            total: number;
+            nextCursor?: { id: number } | null;
+          };
           setItems((prev) => (append ? [...prev, ...data.items] : data.items));
           setTotal(data.total);
+          setNextCursor(data.nextCursor?.id ?? null);
         }
       } catch {
         notify('Could not load deliveries.', 'error');
@@ -240,7 +277,7 @@ export default function RecoveryPage() {
         else setLoading(false);
       }
     },
-    [buildParams, items.length],
+    [buildParams, nextCursor],
   );
 
   const fetchReceivers = useCallback(async () => {
@@ -310,6 +347,7 @@ export default function RecoveryPage() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (restrictionFromError(data)) void refreshEntitlements();
         notify(data?.error?.message || data?.message || 'Resend failed', 'error');
         return;
       }
@@ -330,9 +368,15 @@ export default function RecoveryPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ eventIds: [r.eventId], integrationId: r.integrationId }),
       });
-      const data = (await res.json()) as RedeliverResult;
-      if (res.ok && data.summary.delivered === 1) notify(`Resent to ${r.receiverName} ✓`);
-      else notify(data.results?.[0]?.message || 'Resend failed', 'error');
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (restrictionFromError(body)) void refreshEntitlements();
+        notify(body?.error?.message || body?.message || 'Resend failed', 'error');
+      } else {
+        const data = body as RedeliverResult;
+        if (data.summary?.delivered === 1) notify(`Resent to ${r.receiverName} ✓`);
+        else notify(data.results?.[0]?.message || 'Resend failed', 'error');
+      }
       await Promise.all([fetchStats(), fetchList(false)]);
     } catch {
       notify('Could not reach the recovery API.', 'error');
@@ -409,6 +453,7 @@ export default function RecoveryPage() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (restrictionFromError(data)) void refreshEntitlements();
         notify(data?.error?.message || data?.message || 'Retry failed', 'error');
         return;
       }
@@ -504,6 +549,32 @@ export default function RecoveryPage() {
         setNrError(data?.error?.message || data?.message || 'Failed to create receiver');
         return;
       }
+      // New receivers start paused (server-enforced). Verify with a signed test
+      // delivery and only then go live, so nothing is delivered unverified.
+      let live = false;
+      let testNote = '';
+      if (data?.id) {
+        try {
+          const t = await fetch(`/api/integrations/${data.id}/test`, { method: 'POST' });
+          const tj = await t.json().catch(() => ({}));
+          if (t.ok && tj?.success) {
+            const a = await fetch(`/api/integrations/${data.id}/setup`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ to: 'ACTIVE' }),
+            });
+            live = a.ok;
+          } else {
+            testNote = tj?.httpStatus
+              ? ` (test delivery got HTTP ${tj.httpStatus})`
+              : tj?.error
+                ? ` (${tj.error})`
+                : '';
+          }
+        } catch {
+          /* stays paused; reported below */
+        }
+      }
       await fetchReceivers();
       if (data?.id) setTarget(String(data.id));
       setNewRecvOpen(false);
@@ -511,7 +582,14 @@ export default function RecoveryPage() {
       setNrUrl('');
       setNrAuth('HMAC_SHA256');
       setNrReach(null);
-      notify(`Receiver “${nrName.trim()}” created and selected`);
+      if (live) {
+        notify(`Receiver “${nrName.trim()}” verified, live and selected`);
+      } else {
+        notify(
+          `Receiver “${nrName.trim()}” created but NOT live yet${testNote}: it didn't accept a signed test delivery. Register its key on the receiver, then use Test connection on the integration page.`,
+          'error',
+        );
+      }
     } catch {
       setNrError('Could not reach the integrations API.');
     } finally {
@@ -526,13 +604,13 @@ export default function RecoveryPage() {
           className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${
             toast.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              : 'bg-danger-950/90 border-danger-500/50 text-danger-200'
           }`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           ) : (
-            <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+            <AlertTriangle className="h-4 w-4 text-danger-400 shrink-0" />
           )}
           {toast.text}
         </div>
@@ -554,6 +632,23 @@ export default function RecoveryPage() {
           <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${refreshing ? 'animate-spin' : ''}`} /> Refresh
         </Button>
       </div>
+
+      {/* Plan state: history stays viewable; resending is locked when not entitled. */}
+      {recoveryAccess.override && recoveryAccess.blockedBy && (
+        <AdminOverrideNotice feature="punch_log_recovery" reason={recoveryAccess.blockedBy} />
+      )}
+      {recoveryAccess.restricted && recoveryAccess.blockedBy && (
+        <RestrictionNotice
+          kind={recoveryAccess.blockedBy}
+          feature="punch_log_recovery"
+          message={
+            recoveryAccess.blockedBy === 'expired'
+              ? 'Your subscription has expired. Delivery history stays available to view; renew to resend punches.'
+              : 'Delivery history stays available to view. Resending punches needs Punch Log Recovery — upgrade your plan to use it.'
+          }
+        />
+      )}
+      <WebhookDeliveryBanner />
 
       {/* Stats — click a tile to filter the table by that status */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
@@ -695,11 +790,13 @@ export default function RecoveryPage() {
               className="h-8 px-2 rounded-md border border-input bg-background text-xs min-w-[200px]"
             >
               <option value="">— Choose a receiver —</option>
-              {receivers.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name} — {r.endpointUrl}
-                </option>
-              ))}
+              {receivers
+                .filter((r) => String(r.setupStatus ?? '').toUpperCase() !== 'REVOKED')
+                .map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} — {r.endpointUrl}
+                  </option>
+                ))}
             </select>
             <Can perm="integrations.create">
               <Button
@@ -714,9 +811,16 @@ export default function RecoveryPage() {
                 <Plus className="h-3.5 w-3.5 mr-1" /> New
               </Button>
             </Can>
-            <Button size="sm" className="h-8 text-xs" disabled={!target} onClick={openConfirm}>
+            <Button
+              size="sm"
+              className="h-8 text-xs"
+              disabled={!target || resendLocked}
+              title={resendLocked ? resendLockReason : undefined}
+              onClick={openConfirm}
+            >
               <Send className="h-3.5 w-3.5 mr-1.5" /> Resend selected
             </Button>
+            <FeatureLock feature="punch_log_recovery" />
             <Button
               variant="ghost"
               size="sm"
@@ -839,7 +943,7 @@ export default function RecoveryPage() {
                               className={
                                 r.lastHttpStatus >= 200 && r.lastHttpStatus < 300
                                   ? 'text-emerald-600 dark:text-emerald-400 font-mono'
-                                  : 'text-rose-600 dark:text-rose-400 font-mono'
+                                  : 'text-danger-600 dark:text-danger-400 font-mono'
                               }
                               title={r.lastError || undefined}
                             >
@@ -847,7 +951,7 @@ export default function RecoveryPage() {
                             </span>
                           ) : (
                             <span
-                              className="text-rose-600 dark:text-rose-400 font-mono text-[11px]"
+                              className="text-danger-600 dark:text-danger-400 font-mono text-[11px]"
                               title={r.lastError || undefined}
                             >
                               {r.lastError ? 'network' : '—'}
@@ -867,8 +971,11 @@ export default function RecoveryPage() {
                               <Can perm="deliveries.recover">
                                 <button
                                   onClick={() => resendOne(r)}
-                                  title={`Resend to ${r.receiverName}`}
-                                  className="p-1.5 rounded-md text-primary hover:bg-primary/10"
+                                  disabled={resendLocked}
+                                  title={
+                                    resendLocked ? resendLockReason : `Resend to ${r.receiverName}`
+                                  }
+                                  className="p-1.5 rounded-md text-primary hover:bg-primary/10 disabled:opacity-40 disabled:pointer-events-none"
                                 >
                                   <Send className="h-3.5 w-3.5" />
                                 </button>
@@ -883,7 +990,7 @@ export default function RecoveryPage() {
               </TableBody>
             </Table>
           </div>
-          {!loading && items.length < total && (
+          {!loading && nextCursor != null && (
             <div className="flex items-center justify-center p-3 border-t border-border">
               <Button
                 variant="outline"
@@ -987,7 +1094,7 @@ export default function RecoveryPage() {
                       {r.success ? (
                         <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
                       ) : (
-                        <XCircle className="h-3.5 w-3.5 text-rose-500 shrink-0" />
+                        <XCircle className="h-3.5 w-3.5 text-danger-500 shrink-0" />
                       )}
                       <span className="font-mono text-[10px] text-muted-foreground truncate max-w-[140px]">
                         {r.eventId}
@@ -1011,7 +1118,8 @@ export default function RecoveryPage() {
                         variant="outline"
                         size="sm"
                         onClick={retryFailed}
-                        disabled={resending}
+                        disabled={resending || resendLocked}
+                        title={resendLocked ? resendLockReason : undefined}
                         className="text-amber-600 dark:text-amber-400 border-amber-500/30 hover:bg-amber-500/10"
                       >
                         {resending ? (
@@ -1037,7 +1145,12 @@ export default function RecoveryPage() {
                   >
                     Cancel
                   </Button>
-                  <Button size="sm" onClick={runResend} disabled={resending}>
+                  <Button
+                    size="sm"
+                    onClick={runResend}
+                    disabled={resending || resendLocked}
+                    title={resendLocked ? resendLockReason : undefined}
+                  >
                     {resending ? (
                       <>
                         <RefreshCw className="h-3.5 w-3.5 mr-1.5 animate-spin" /> Resending…
@@ -1226,7 +1339,7 @@ export default function RecoveryPage() {
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
               <div>
                 <label className="text-[11px] text-muted-foreground mb-1 block">
-                  Name <span className="text-rose-500">*</span>
+                  Name <span className="text-danger-500">*</span>
                 </label>
                 <Input
                   value={nrName}
@@ -1237,7 +1350,7 @@ export default function RecoveryPage() {
               </div>
               <div>
                 <label className="text-[11px] text-muted-foreground mb-1 block">
-                  Endpoint URL <span className="text-rose-500">*</span>
+                  Endpoint URL <span className="text-danger-500">*</span>
                 </label>
                 <Input
                   value={nrUrl}
@@ -1272,7 +1385,7 @@ export default function RecoveryPage() {
                 page, where you can also send a test dispatch.
               </p>
               {nrError && (
-                <p className="text-xs text-rose-500 flex items-center gap-1">
+                <p className="text-xs text-danger-500 flex items-center gap-1">
                   <AlertTriangle className="h-3 w-3" /> {nrError}
                 </p>
               )}
@@ -1373,7 +1486,7 @@ function Tile({
   const cls = {
     good: 'text-emerald-600 dark:text-emerald-400',
     warn: 'text-amber-600 dark:text-amber-400',
-    bad: 'text-rose-600 dark:text-rose-400',
+    bad: 'text-danger-600 dark:text-danger-400',
     neutral: 'text-foreground',
   }[tone];
   return (
@@ -1432,7 +1545,7 @@ function Seg({
 function StatusBadge({ status, manual }: { status: DeliveryStatus; manual: boolean }) {
   const map: Record<DeliveryStatus, string> = {
     DELIVERED: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
-    FAILED: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
+    FAILED: 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30',
     RETRYING: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
     PENDING: 'bg-muted text-muted-foreground border-border',
   };
@@ -1453,7 +1566,7 @@ function AttemptBadge({ status }: { status: string }) {
       ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
       : status === 'RETRYABLE'
         ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
-        : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30';
+        : 'bg-danger-500/10 text-danger-600 dark:text-danger-400 border-danger-500/30';
   return (
     <Badge variant="outline" className={`text-[9px] font-semibold ${cls}`}>
       {status}

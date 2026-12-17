@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock('@attendance/database', () => ({
   DatabaseClient: class {},
+  bindToConnection: (conn: unknown) => conn,
   DeviceRepository: class {
     findById = h.repoFindById;
     findAll = h.repoFindAll;
@@ -30,6 +31,7 @@ vi.mock('@attendance/database', () => ({
 }));
 vi.mock('@attendance/adapter-hikvision', () => ({ HikvisionDeviceAdapter: class {} }));
 vi.mock('@attendance/adapter-zkteco', () => ({ ZKTecoDeviceAdapter: class {} }));
+vi.mock('@attendance/adapter-anviz', () => ({ AnvizDeviceAdapter: class {} }));
 vi.mock('@attendance/adapter-suprema', () => ({ SupremaDeviceAdapter: class {} }));
 vi.mock('@attendance/contracts', () => ({
   DeviceStatus: { ONLINE: 'ONLINE', OFFLINE: 'OFFLINE' },
@@ -43,6 +45,9 @@ const db = { query: h.dbQuery } as any;
 const entitlements = {
   assertCanAddDevice: vi.fn(),
   assertDeviceModelAllowed: vi.fn(),
+  activeViolation: vi.fn().mockResolvedValue(null),
+  deviceAddViolation: vi.fn().mockResolvedValue(null),
+  deviceModelViolation: vi.fn().mockResolvedValue(null),
 } as any;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
@@ -104,6 +109,63 @@ describe('DevicesService write isolation (update/delete)', () => {
   it('a tenant cannot update another tenant’s device (404)', async () => {
     h.repoFindById.mockResolvedValue({ id: 7, tenant_id: 200 });
     const svc = new DevicesService(db, logger, entitlements);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- partial DTO fixture
     await expect(svc.update(7, { name: 'x' } as any, TENANT_A)).rejects.toThrow(NotFoundException);
   });
+});
+
+describe('collection mode is system-decided (client value ignored)', () => {
+  /* eslint-disable @typescript-eslint/no-explicit-any -- partial DTO fixtures */
+  it('an update ignores a client-supplied mode; a vendor change re-derives it', async () => {
+    h.repoFindById.mockResolvedValue({ id: 7, tenant_id: 100, vendor: 'HIKVISION', metadata: {} });
+    const svc: any = new DevicesService(db, logger, entitlements);
+    await svc.update(7, { name: 'x', connectionMode: 'PULL' }, TENANT_A);
+    expect(svc.deviceRepo.update.mock.calls[0][1].connectionMode).toBeUndefined();
+    await svc.update(7, { vendor: 'suprema', connectionMode: 'PUSH' }, TENANT_A);
+    expect(svc.deviceRepo.update.mock.calls[1][1].connectionMode).toBe('REALTIME');
+  });
+  /* eslint-enable @typescript-eslint/no-explicit-any */
+});
+
+describe('probe-settings (edit-mode Test Connection)', () => {
+  /* eslint-disable @typescript-eslint/no-explicit-any -- partial DTO fixtures */
+  const stored = {
+    id: 7,
+    tenant_id: 100,
+    vendor: 'HIKVISION',
+    device_code: 'DEV-1',
+    name: 'Gate',
+    host: '10.0.0.5',
+    port: 80,
+    metadata: { username: 'admin', password: 'stored-secret', useHttps: false },
+  };
+
+  it('a blank password falls back to the stored one; typed fields win', async () => {
+    h.repoFindById.mockResolvedValue(stored);
+    const svc: any = new DevicesService(db, logger, entitlements);
+    const probe = vi.spyOn(svc, 'probeDevice').mockResolvedValue({ success: true });
+    await svc.probeEditedSettings(7, { host: '10.0.0.9', password: '' }, TENANT_A);
+    const arg = probe.mock.calls[0]![0] as any;
+    expect(arg.password).toBe('stored-secret');
+    expect(arg.host).toBe('10.0.0.9');
+    expect(arg.username).toBe('admin');
+    expect(arg.deviceCode).toBe('DEV-1');
+  });
+
+  it('a typed password overrides the stored one', async () => {
+    h.repoFindById.mockResolvedValue(stored);
+    const svc: any = new DevicesService(db, logger, entitlements);
+    const probe = vi.spyOn(svc, 'probeDevice').mockResolvedValue({ success: true });
+    await svc.probeEditedSettings(7, { password: 'new-secret' }, TENANT_A);
+    expect((probe.mock.calls[0]![0] as any).password).toBe('new-secret');
+  });
+
+  it('another tenant’s device is 404 and never probed', async () => {
+    h.repoFindById.mockResolvedValue({ ...stored, tenant_id: 200 });
+    const svc: any = new DevicesService(db, logger, entitlements);
+    const probe = vi.spyOn(svc, 'probeDevice');
+    await expect(svc.probeEditedSettings(7, {}, TENANT_A)).rejects.toThrow(NotFoundException);
+    expect(probe).not.toHaveBeenCalled();
+  });
+  /* eslint-enable @typescript-eslint/no-explicit-any */
 });

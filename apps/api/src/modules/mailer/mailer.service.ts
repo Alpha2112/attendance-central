@@ -109,7 +109,8 @@ export class MailerService {
   }
 
   private wrap(title: string, name: string, body: string, cta: string, link: string): string {
-    const esc = (s: string) => s.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' })[c] ?? c);
+    const esc = (s: string) =>
+      s.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' })[c] ?? c);
     return `<!doctype html><html><body style="font-family:system-ui,Arial,sans-serif;background:#f6f7f9;padding:24px;color:#111">
   <div style="max-width:480px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:28px">
     <h1 style="font-size:18px;margin:0 0 12px">${esc(title)}</h1>

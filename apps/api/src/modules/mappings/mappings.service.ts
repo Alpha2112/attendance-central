@@ -1,4 +1,16 @@
-import { Injectable, Inject, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Inject,
+  Optional,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
+import {
+  EntitlementsService,
+  type EntitlementViolation,
+} from '../entitlements/entitlements.service.js';
+import { buildOverrideAuditEntry } from '../entitlements/override-audit.js';
+import { AuditService } from '../audit/audit.service.js';
 import { DatabaseClient } from '@attendance/database';
 import { DeviceEmployeeMappingRepository } from '@attendance/database';
 import { DeviceRepository } from '@attendance/database';
@@ -51,6 +63,8 @@ export class MappingsService {
   constructor(
     @Inject(DatabaseClient) private readonly dbClient: DatabaseClient,
     @Inject(LOGGER_TOKEN) private readonly logger: AppLogger,
+    @Inject(EntitlementsService) private readonly entitlements: EntitlementsService,
+    @Optional() @Inject(AuditService) private readonly audit?: AuditService,
   ) {
     this.mappingRepo = new DeviceEmployeeMappingRepository(this.dbClient);
     this.deviceRepo = new DeviceRepository(this.dbClient);
@@ -70,10 +84,13 @@ export class MappingsService {
         if (org) numericOrgId = org.id;
       }
     }
-    const rows = await this.mappingRepo.findAll(numericOrgId);
-    // Tenant isolation: confine to the caller's tenant (the optional org filter
-    // only narrows within it). Platform scope sees everything.
-    if (!tenant || activeTenantScope(tenant).all) return rows;
+    // Tenant isolation: confine to the caller's tenant IN SQL (the optional org
+    // filter only narrows within it). Platform scope sees everything.
+    if (!tenant || activeTenantScope(tenant).all) return this.mappingRepo.findAll(numericOrgId);
+    const tenantId = activeTenantScope(tenant).tenantId;
+    if (tenantId == null) return [];
+    const rows = await this.mappingRepo.findAll(numericOrgId, tenantId);
+    // Defence in depth: the SQL already scopes, this re-checks every row.
     return rows.filter((r) => ownsTenantRow(tenant, r.tenant_id));
   }
 
@@ -99,10 +116,19 @@ export class MappingsService {
   private async resolveOrganizationId(
     organizationId: string | number | undefined,
     fallback: number,
+    tenant?: TenantContext,
   ): Promise<number> {
     if (organizationId === undefined || organizationId === null || organizationId === '') {
       return fallback;
     }
+    // A tenant-confined caller gets the SAME 404 for an unknown organization as
+    // for another tenant's one, so organization ids can't be probed for
+    // existence. Legacy / unconfined platform calls keep the descriptive 400.
+    const confined = tenant != null && !activeTenantScope(tenant).all;
+    const notFound = (msg: string) =>
+      confined
+        ? new NotFoundException('Target organization not found in your tenant')
+        : new BadRequestException(msg);
 
     // Numeric id (number, or a string that is purely digits)
     const asNumber =
@@ -114,14 +140,25 @@ export class MappingsService {
 
     if (!Number.isNaN(asNumber)) {
       const org = await this.orgRepo.findById(asNumber);
-      if (!org) throw new BadRequestException(`Organization ${asNumber} does not exist.`);
+      if (!org) throw notFound(`Organization ${asNumber} does not exist.`);
       return org.id;
     }
 
     // Otherwise treat it as an organization code
     const byCode = await this.orgRepo.findByCode(String(organizationId));
-    if (!byCode) throw new BadRequestException(`Organization "${organizationId}" does not exist.`);
+    if (!byCode) throw notFound(`Organization "${organizationId}" does not exist.`);
     return byCode.id;
+  }
+
+  /**
+   * Error for a requested device code that doesn't resolve. A tenant-confined
+   * caller gets the same 404 as for another tenant's device (no probing);
+   * legacy / unconfined calls get a descriptive 400.
+   */
+  private unknownDevice(deviceCode: string, tenant?: TenantContext): Error {
+    return tenant != null && !activeTenantScope(tenant).all
+      ? new NotFoundException('Target device not found in your tenant')
+      : new BadRequestException(`Unknown target terminal "${deviceCode}".`);
   }
 
   /** Rejects a mapping targeting a device outside the caller's tenant. */
@@ -141,7 +178,7 @@ export class MappingsService {
     // 1. Resolve organization. Workspace-confined callers default to their
     //    workspace org; any explicit org must belong to their tenant.
     const fallbackOrg = tenant && !activeTenantScope(tenant).all ? tenant.organizationId : 1;
-    const orgId = await this.resolveOrganizationId(dto.organizationId, fallbackOrg);
+    const orgId = await this.resolveOrganizationId(dto.organizationId, fallbackOrg, tenant);
     // Tenant isolation + stamping only in a tenant context; legacy calls unchanged.
     let writeTenantId: number | null = null;
     if (tenant) {
@@ -154,13 +191,17 @@ export class MappingsService {
       writeTenantId = resolveWriteTenantId(tenant, targetOrg?.tenant_id ?? null);
     }
 
+    // Mapping writes need an active subscription (all plans — mapping is core).
+    await this.enforceActive(tenant, 'mappings.create');
+
     // 2. Resolve target device
     let targetDeviceId = dto.deviceId;
     if (!targetDeviceId && dto.deviceCode) {
       const dev = await this.deviceRepo.findByOrgAndCode(orgId, dto.deviceCode);
-      if (dev) {
-        targetDeviceId = dev.id;
-      }
+      // An explicitly requested terminal that doesn't exist is an error — never
+      // silently fall back to some other device in the organization.
+      if (!dev) throw this.unknownDevice(dto.deviceCode, tenant);
+      targetDeviceId = dev.id;
     }
 
     if (!targetDeviceId) {
@@ -213,6 +254,7 @@ export class MappingsService {
     tenant?: TenantContext,
   ): Promise<DeviceEmployeeMappingWithDevice> {
     const existing = await this.findById(id, tenant);
+    await this.enforceActive(tenant, 'mappings.update');
 
     // Merge metadata
     const metadata: Record<string, unknown> = { ...(existing.metadata || {}) };
@@ -224,19 +266,26 @@ export class MappingsService {
     // the mapping on its current organization.
     const newOrgId =
       dto.organizationId !== undefined && dto.organizationId !== ''
-        ? await this.resolveOrganizationId(dto.organizationId, existing.organization_id)
+        ? await this.resolveOrganizationId(dto.organizationId, existing.organization_id, tenant)
         : undefined;
     // A re-bound organization must belong to the caller's tenant.
     if (newOrgId !== undefined && tenant) {
       const targetOrg = await this.orgRepo.findById(newOrgId);
-      assertTenantOwnership(tenant, targetOrg?.tenant_id, 'Target organization not found in your tenant');
+      assertTenantOwnership(
+        tenant,
+        targetOrg?.tenant_id,
+        'Target organization not found in your tenant',
+      );
     }
     const effectiveOrgId = newOrgId ?? existing.organization_id;
 
     let targetDeviceId = dto.deviceId;
     if (!targetDeviceId && dto.deviceCode) {
       const dev = await this.deviceRepo.findByOrgAndCode(effectiveOrgId, dto.deviceCode);
-      if (dev) targetDeviceId = dev.id;
+      // Previously an unknown code was silently ignored (the edit "succeeded"
+      // without re-binding the terminal). Reject it instead.
+      if (!dev) throw this.unknownDevice(dto.deviceCode, tenant);
+      targetDeviceId = dev.id;
     }
     // A re-bound device must belong to the caller's tenant.
     await this.assertDeviceInTenant(targetDeviceId, tenant);
@@ -257,8 +306,37 @@ export class MappingsService {
 
   public async delete(id: number, tenant?: TenantContext): Promise<void> {
     await this.findById(id, tenant);
+    await this.enforceActive(tenant, 'mappings.delete');
     await this.mappingRepo.delete(id);
     this.logger.info({ id }, 'Deleted identity mapping');
+  }
+
+  /**
+   * Expired-subscription block for single mapping writes. Tenants get the 403;
+   * a platform admin confined to a workspace is allowed and audited. Legacy
+   * no-context calls, unconfined platform calls and grandfathered tenants (no
+   * subscription) are unaffected. Bulk import is covered by FeatureGuard.
+   */
+  private async enforceActive(tenant: TenantContext | undefined, action: string): Promise<void> {
+    if (!tenant) return;
+    const active = activeTenantScope(tenant);
+    if (active.all || active.tenantId == null) return;
+    const violation: EntitlementViolation | null = await this.entitlements.activeViolation(
+      active.tenantId,
+    );
+    if (!violation) return;
+    if (tenant.scope !== 'PLATFORM') throw EntitlementsService.toForbidden(violation);
+    this.audit?.record(
+      buildOverrideAuditEntry({
+        actor: { id: tenant.userId },
+        tenantId: active.tenantId,
+        resource: action,
+        resourceType: 'limit',
+        reason: violation.error,
+        planCode: violation.planCode,
+        details: violation.details,
+      }),
+    );
   }
 
   // ======================= Bulk import / validation =======================
@@ -305,7 +383,7 @@ export class MappingsService {
     // Map org -> tenant so each upsert is stamped with the correct isolation
     // tenant_id (tenant callers always write into their own tenant).
     const orgTenant = new Map<number, number | null>();
-    for (const o of await this.orgRepo.list()) orgTenant.set(o.id, o.tenant_id ?? null);
+    for (const o of await this.bulkOrgs(tenant)) orgTenant.set(o.id, o.tenant_id ?? null);
 
     for (const row of validated) {
       const n = row.normalized;
@@ -372,18 +450,48 @@ export class MappingsService {
   }
 
   /** Build the shared lookup maps used to validate a whole batch in one pass. */
+  /**
+   * Organizations the caller may bulk-write into: its tenant's (queried by
+   * tenant in SQL) inside a workspace, every organization when unconfined.
+   */
+  private async bulkOrgs(tenant?: TenantContext): Promise<OrganizationEntity[]> {
+    const tenantId = this.bulkTenantId(tenant);
+    if (tenantId === undefined) return this.orgRepo.list();
+    return tenantId == null ? [] : this.orgRepo.listByTenant(tenantId);
+  }
+
+  /** undefined = unconfined (whole platform); null = confined but no tenant; else the tenant. */
+  private bulkTenantId(tenant?: TenantContext): number | null | undefined {
+    if (tenant == null) return undefined;
+    const active = activeTenantScope(tenant);
+    return active.all ? undefined : active.tenantId;
+  }
+
   private async buildBulkContext(tenant?: TenantContext): Promise<BulkContext> {
-    const [allOrgs, allDevices, allExisting] = await Promise.all([
-      this.orgRepo.list(),
-      this.deviceRepo.findAll(),
-      this.mappingRepo.findAll(),
-    ]);
+    // Inside a workspace, load only that tenant's orgs, devices and mappings
+    // (scoped in SQL) instead of the whole platform's tables.
+    const tenantId = this.bulkTenantId(tenant);
+    const [allOrgs, allDevices, allExisting] =
+      tenantId === undefined
+        ? await Promise.all([
+            this.orgRepo.list(),
+            this.deviceRepo.findAll(),
+            this.mappingRepo.findAll(),
+          ])
+        : tenantId == null
+          ? [[], [], []]
+          : await Promise.all([
+              this.orgRepo.listByTenant(tenantId),
+              this.deviceRepo.listByTenant(tenantId),
+              this.mappingRepo.findAll(undefined, tenantId),
+            ]);
 
     // Tenant isolation: inside a workspace (a true tenant, or a platform admin
     // confined to a workspace host) validation/import runs only against that
     // tenant's orgs, devices and mappings, so a row referencing another tenant's
     // org/device simply fails to resolve (reported as an error) and no
     // cross-tenant write is possible. An unconfined platform admin sees everything.
+    // The in-memory filter below re-checks the SQL scoping (defence in depth).
     const scoped = tenant != null && !activeTenantScope(tenant).all;
     const inTenant = (t: number | null | undefined): boolean => !scoped || ownsTenantRow(tenant, t);
     const orgs = allOrgs.filter((o) => inTenant(o.tenant_id));

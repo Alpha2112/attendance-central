@@ -1,3 +1,5 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+// Test fixtures intentionally use partial `as any` casts for DTO/context shapes.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
 
@@ -49,7 +51,11 @@ const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 function makeService() {
   // DatabaseClient + logger are not used directly (repos are mocked), so any
   // object satisfies the manual construction that bypasses Nest DI.
-  return new MappingsService({} as never, logger as never);
+  return new MappingsService(
+    {} as never,
+    logger as never,
+    { activeViolation: async () => null } as never,
+  );
 }
 
 function mappingRow(organizationId: number) {

@@ -18,6 +18,8 @@ import {
   RefreshCw,
   AlertTriangle,
   KeyRound,
+  Pause,
+  Play,
 } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Can } from '@/components/can';
@@ -25,6 +27,9 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { StatTile } from '@/components/stat-tile';
 import { IntegrationEditDrawer } from '@/components/integration-edit-drawer';
+import { FeatureLock, restrictionFromError, useFeatureAccess } from '@/components/feature-gate';
+import { WebhookDeliveryBanner } from '@/components/webhook-delivery-banner';
+import { useEntitlements } from '@/lib/entitlements';
 import { copyText } from '@/lib/clipboard';
 import {
   Table,
@@ -201,6 +206,9 @@ function Drawer({
 
 export default function IntegrationsPage() {
   const { user } = useAuth();
+  // Plan gate for configuring / exercising delivery (backend is authoritative).
+  const webhooks = useFeatureAccess('webhooks');
+  const { refresh: refreshEntitlements } = useEntitlements();
   // Label the header with the active workspace rather than a hardcoded org.
   const workspaceLabel = user?.tenantSubdomain?.toUpperCase() || 'WORKSPACE';
 
@@ -210,6 +218,7 @@ export default function IntegrationsPage() {
   const [refreshing, setRefreshing] = useState(false);
 
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [togglingId, setTogglingId] = useState<number | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
   // In-place edit drawer (shared wizard-style component).
@@ -251,11 +260,67 @@ export default function IntegrationsPage() {
     void fetchAll();
   }, [fetchAll]);
 
+  // Pause = hold: punches are kept and delivered when the receiver is resumed.
+  const handleToggleDelivery = async (id: number, name: string, pause: boolean) => {
+    setTogglingId(id);
+    try {
+      const res = await fetch(`/api/integrations/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: pause ? 'PAUSED' : 'ACTIVE' }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string };
+        message?: string;
+      };
+      if (!res.ok) {
+        showToast(
+          body?.error?.message ||
+            body?.message ||
+            `Could not ${pause ? 'pause' : 'resume'} “${name}”.`,
+          'error',
+        );
+        return;
+      }
+      showToast(
+        pause
+          ? `“${name}” paused — new punches are kept and sent when you resume.`
+          : `“${name}” resumed — kept punches are being sent now.`,
+      );
+      await fetchAll();
+    } catch {
+      showToast(`Could not ${pause ? 'pause' : 'resume'} “${name}”.`, 'error');
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
   const handleTest = async (id: number) => {
     setTestingId(id);
     setTestResult(null);
     try {
       const res = await fetch(`/api/integrations/${id}/test`, { method: 'POST' });
+      if (!res.ok) {
+        // A 403 plan restriction / permission error is not a delivery result.
+        const body = (await res.json().catch(() => ({}))) as {
+          error?: { message?: string };
+          message?: string;
+        };
+        const restriction = restrictionFromError(body);
+        if (restriction) void refreshEntitlements();
+        setTestResult({
+          id,
+          success: false,
+          httpStatus: null,
+          latencyMs: 0,
+          error:
+            restriction?.message ||
+            body?.error?.message ||
+            body?.message ||
+            `Test dispatch failed (HTTP ${res.status})`,
+        });
+        return;
+      }
       const data = (await res.json()) as {
         success?: boolean;
         httpStatus?: number | null;
@@ -313,10 +378,18 @@ export default function IntegrationsPage() {
       const res = await fetch(`/api/integrations/${id}`, { method: 'DELETE' });
       setDetail(null);
       void fetchAll();
-      showToast(
-        res.ok ? 'Webhook subscription deleted' : 'Failed to delete subscription',
-        res.ok ? 'success' : 'error',
-      );
+      if (res.ok) {
+        showToast('Webhook subscription deleted');
+      } else {
+        const body = (await res.json().catch(() => ({}))) as {
+          error?: { message?: string };
+          message?: string;
+        };
+        showToast(
+          body?.error?.message || body?.message || 'Failed to delete subscription',
+          'error',
+        );
+      }
     } catch {
       showToast('Failed to delete subscription', 'error');
     } finally {
@@ -335,13 +408,13 @@ export default function IntegrationsPage() {
           className={`fixed top-5 right-5 z-[60] px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border animate-in slide-in-from-top-4 duration-200 ${
             toast.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              : 'bg-danger-950/90 border-danger-500/50 text-danger-200'
           }`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           ) : (
-            <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+            <AlertTriangle className="h-4 w-4 text-danger-400 shrink-0" />
           )}
           <span>{toast.text}</span>
         </div>
@@ -383,19 +456,25 @@ export default function IntegrationsPage() {
             Refresh
           </Button>
           <Can perm="integrations.create">
-            <Button
-              size="sm"
-              className="font-semibold shadow-xs"
-              onClick={() => {
-                window.location.href = '/integrations/setup';
-              }}
-            >
-              <Sparkles className="h-4 w-4 mr-1.5" />
-              Register integration
-            </Button>
+            <span title={webhooks.restricted ? webhooks.reason : undefined}>
+              <Button
+                size="sm"
+                className="font-semibold shadow-xs"
+                disabled={webhooks.restricted}
+                onClick={() => {
+                  window.location.href = '/integrations/setup';
+                }}
+              >
+                <Sparkles className="h-4 w-4 mr-1.5" />
+                Register integration
+                <FeatureLock feature="webhooks" className="ml-1.5" />
+              </Button>
+            </span>
           </Can>
         </div>
       </div>
+
+      <WebhookDeliveryBanner />
 
       {/* Test result banner */}
       {testResult && (
@@ -403,13 +482,13 @@ export default function IntegrationsPage() {
           className={`p-3.5 rounded-lg border text-xs flex items-start gap-2 animate-in slide-in-from-top-2 ${
             testResult.success
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-              : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+              : 'bg-danger-500/10 border-danger-500/30 text-danger-700 dark:text-danger-300'
           }`}
         >
           {testResult.success ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
           ) : (
-            <AlertTriangle className="h-4 w-4 text-rose-500 shrink-0 mt-0.5" />
+            <AlertTriangle className="h-4 w-4 text-danger-500 shrink-0 mt-0.5" />
           )}
           <div className="space-y-0.5">
             <div className="font-semibold">
@@ -556,20 +635,40 @@ export default function IntegrationsPage() {
                       className={`text-[10px] font-semibold ${
                         item.status === 'ACTIVE'
                           ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                          : 'bg-muted text-muted-foreground border-border'
+                          : item.status === 'PAUSED'
+                            ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30'
+                            : 'bg-muted text-muted-foreground border-border'
                       }`}
+                      title={
+                        item.status === 'PAUSED'
+                          ? 'Paused — new punches are kept and sent when you resume'
+                          : undefined
+                      }
                     >
                       {item.status}
                     </Badge>
                     {item.setupStatus && item.setupStatus !== 'ACTIVE' && (
                       <div className="mt-1">
-                        <a
-                          href={`/integrations/setup?id=${item.id}`}
-                          className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-600 hover:underline dark:text-amber-400"
+                        <Can
+                          perm="integrations.edit"
+                          fallback={
+                            <span
+                              title='Continuing setup requires the "Edit Integration" permission.'
+                              className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-600/70 dark:text-amber-400/70"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              {item.setupStatus.replace(/_/g, ' ').toLowerCase()}
+                            </span>
+                          }
                         >
-                          <Sparkles className="h-3 w-3" />
-                          {item.setupStatus.replace(/_/g, ' ').toLowerCase()} · continue
-                        </a>
+                          <a
+                            href={`/integrations/setup?id=${item.id}`}
+                            className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-600 hover:underline dark:text-amber-400"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            {item.setupStatus.replace(/_/g, ' ').toLowerCase()} · continue
+                          </a>
+                        </Can>
                       </div>
                     )}
                   </TableCell>
@@ -595,37 +694,79 @@ export default function IntegrationsPage() {
                         <Eye className="h-3 w-3 mr-1" />
                         Details
                       </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 text-xs font-medium"
-                        disabled={testingId === item.id}
-                        onClick={() => void handleTest(item.id)}
-                      >
-                        <Zap
-                          className={`h-3 w-3 mr-1 ${testingId === item.id ? 'animate-pulse' : ''}`}
-                        />
-                        {testingId === item.id ? 'Dispatching…' : 'Test'}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 px-2 text-xs font-medium"
-                        title="Edit"
-                        onClick={() => setEditId(item.id)}
-                      >
-                        <Pencil className="h-3 w-3" />
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-7 px-2 text-xs font-medium text-rose-500 border-rose-500/30 hover:bg-rose-500/10"
-                        title="Delete"
-                        disabled={deletingId === item.id}
-                        onClick={() => requestDelete(item.id, item.name)}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
+                      <Can perm="integrations.test">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 text-xs font-medium"
+                          disabled={testingId === item.id || webhooks.restricted}
+                          title={webhooks.restricted ? webhooks.reason : undefined}
+                          onClick={() => void handleTest(item.id)}
+                        >
+                          <Zap
+                            className={`h-3 w-3 mr-1 ${testingId === item.id ? 'animate-pulse' : ''}`}
+                          />
+                          {testingId === item.id ? 'Dispatching…' : 'Test'}
+                        </Button>
+                      </Can>
+                      <Can perm="integrations.edit">
+                        {item.status === 'ACTIVE' && (
+                          // Pausing only stops delivery — allowed even on a restricted plan.
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2 text-xs font-medium"
+                            title="Pause delivery — punches are kept and sent when you resume"
+                            aria-label={`Pause delivery to ${item.name}`}
+                            disabled={togglingId === item.id}
+                            onClick={() => void handleToggleDelivery(item.id, item.name, true)}
+                          >
+                            <Pause className="h-3 w-3" />
+                          </Button>
+                        )}
+                        {item.status === 'PAUSED' && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2 text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                            title={
+                              webhooks.restricted
+                                ? webhooks.reason
+                                : 'Resume delivery — kept punches are sent right away'
+                            }
+                            aria-label={`Resume delivery to ${item.name}`}
+                            disabled={togglingId === item.id || webhooks.restricted}
+                            onClick={() => void handleToggleDelivery(item.id, item.name, false)}
+                          >
+                            <Play className="h-3 w-3" />
+                          </Button>
+                        )}
+                      </Can>
+                      <Can perm="integrations.edit">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-xs font-medium"
+                          title={webhooks.restricted ? webhooks.reason : 'Edit'}
+                          disabled={webhooks.restricted}
+                          onClick={() => setEditId(item.id)}
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </Button>
+                      </Can>
+                      {/* Delete is access-removal: allowed even on an expired/downgraded plan. */}
+                      <Can perm="integrations.delete">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-xs font-medium text-danger-500 border-danger-500/30 hover:bg-danger-500/10"
+                          title="Delete"
+                          disabled={deletingId === item.id}
+                          onClick={() => requestDelete(item.id, item.name)}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </Can>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -777,34 +918,44 @@ export default function IntegrationsPage() {
               </Block>
             </div>
             <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/20 p-3 shrink-0">
-              <Button
-                variant="outline"
-                size="sm"
-                className="text-rose-500 border-rose-500/30 hover:bg-rose-500/10"
-                onClick={() => requestDelete(detail.id, detail.name)}
-              >
-                <Trash2 className="h-3.5 w-3.5 mr-1" /> Delete
-              </Button>
-              <div className="flex items-center gap-2">
+              <Can perm="integrations.delete">
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => {
-                    setEditId(detail.id);
-                    setDetail(null);
-                  }}
+                  className="text-danger-500 border-danger-500/30 hover:bg-danger-500/10"
+                  onClick={() => requestDelete(detail.id, detail.name)}
                 >
-                  <Pencil className="h-3.5 w-3.5 mr-1" /> Edit
+                  <Trash2 className="h-3.5 w-3.5 mr-1" /> Delete
                 </Button>
-                <Button
-                  size="sm"
-                  className="font-semibold"
-                  disabled={testingId === detail.id}
-                  onClick={() => void handleTest(detail.id)}
-                >
-                  <Zap className="h-3.5 w-3.5 mr-1" />
-                  {testingId === detail.id ? 'Dispatching…' : 'Send Test Dispatch'}
-                </Button>
+              </Can>
+              <div className="flex items-center gap-2">
+                <Can perm="integrations.edit">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={webhooks.restricted}
+                    title={webhooks.restricted ? webhooks.reason : undefined}
+                    onClick={() => {
+                      setEditId(detail.id);
+                      setDetail(null);
+                    }}
+                  >
+                    <Pencil className="h-3.5 w-3.5 mr-1" /> Edit
+                  </Button>
+                </Can>
+                <Can perm="integrations.test">
+                  <Button
+                    size="sm"
+                    className="font-semibold"
+                    disabled={testingId === detail.id || webhooks.restricted}
+                    title={webhooks.restricted ? webhooks.reason : undefined}
+                    onClick={() => void handleTest(detail.id)}
+                  >
+                    <Zap className="h-3.5 w-3.5 mr-1" />
+                    {testingId === detail.id ? 'Dispatching…' : 'Send Test Dispatch'}
+                    <FeatureLock feature="webhooks" className="ml-1.5" />
+                  </Button>
+                </Can>
               </div>
             </div>
           </>
@@ -821,8 +972,8 @@ export default function IntegrationsPage() {
         width="md"
       >
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3.5 flex gap-3">
-            <AlertTriangle className="h-5 w-5 text-rose-500 shrink-0 mt-0.5" />
+          <div className="rounded-lg border border-danger-500/30 bg-danger-500/5 p-3.5 flex gap-3">
+            <AlertTriangle className="h-5 w-5 text-danger-500 shrink-0 mt-0.5" />
             <div className="space-y-1 text-sm">
               <p className="font-medium text-foreground">Delete “{deleteTarget?.name}”?</p>
               <p className="text-xs text-muted-foreground">
@@ -846,7 +997,7 @@ export default function IntegrationsPage() {
           <Button
             type="button"
             size="sm"
-            className="bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+            className="bg-danger-600 hover:bg-danger-700 text-white font-semibold"
             onClick={() => void confirmDelete()}
             disabled={deletingId !== null}
           >

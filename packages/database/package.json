@@ -11,8 +11,12 @@
     "test": "vitest run",
     "migrate:up": "tsx src/cli.ts up",
     "migrate:status": "tsx src/cli.ts status",
+    "partitions:ensure": "tsx src/cli.ts partitions:ensure",
+    "partitions:drop": "tsx src/cli.ts partitions:drop",
+    "outbox:prune": "tsx src/cli.ts outbox:prune",
     "seed": "tsx src/cli.ts seed",
     "seed:rbac": "tsx src/seeds/rbac.seed.ts",
+    "mfa:reset": "tsx src/ops/mfa-reset.ts",
     "clean": "rm -rf dist"
   },
   "dependencies": {

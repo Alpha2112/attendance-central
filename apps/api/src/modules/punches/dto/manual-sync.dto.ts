@@ -20,6 +20,8 @@ export class ManualSyncFetchDto {
 export class ManualSyncCommitRowDto {
   @ApiProperty() vendorUserId!: string;
   @ApiProperty() punchTimeUtc!: string; // ISO
+  /** The terminal's own clock reading with its offset (from fetch); optional. */
+  @ApiPropertyOptional() punchTimeTerminal?: string;
   @ApiProperty() punchType!: string;
   @ApiProperty() verificationType!: string;
   @ApiPropertyOptional() deviceRecordId?: string;
@@ -57,7 +59,10 @@ export interface SyncCandidate {
   mapped: boolean;
   deviceRecordId: string;
   punchTimeUtc: string; // ISO
+  /** Terminal clock reading as shown on the terminal (display). */
   punchTimeLocal: string;
+  /** Terminal clock reading with its UTC offset — sent back on commit. */
+  punchTimeTerminal: string;
   eventDate: string; // YYYY-MM-DD
   punchType: string;
   verificationType: string;

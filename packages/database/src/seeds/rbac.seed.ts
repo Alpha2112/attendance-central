@@ -17,6 +17,7 @@ import { createLogger } from '@attendance/logging';
 import { DatabaseClient } from '../pool.js';
 import { hashPassword } from '../security/password.js';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import { PLATFORM_ONLY_PERMISSION_CODES } from '../rbac/platform-permissions.js';
 
 // --- EDIT THESE (or override with env vars) ---------------------------------
 const SUPERADMIN_EMAIL = process.env.SEED_SUPERADMIN_EMAIL || 'superadmin@techive.local';
@@ -332,6 +333,26 @@ const PERMISSIONS: PermDef[] = [
     action: 'manage',
   },
 
+  // Tenant billing (own workspace) — distinct from platform `subscriptions.manage`.
+  {
+    code: 'billing.view',
+    name: 'View Billing',
+    description:
+      'Open Billing & Plans — current plan, usage and limits, payment history, invoices, activation codes and plan requests for your own workspace.',
+    module: 'Billing',
+    page: 'Billing & Plans',
+    action: 'view',
+  },
+  {
+    code: 'billing.manage',
+    name: 'Manage Billing',
+    description:
+      'Change the workspace plan: subscribe/pay (sandbox), submit, withdraw or answer plan-change requests, and redeem activation codes.',
+    module: 'Billing',
+    page: 'Billing & Plans',
+    action: 'manage',
+  },
+
   // Super-Admin Platform (Phase 6) — global oversight (platform-only)
   {
     code: 'platform.analytics',
@@ -496,6 +517,35 @@ const PERMISSIONS: PermDef[] = [
     action: 'edit',
   },
 
+  // Access Control — Security (two-step sign-in)
+  {
+    code: 'security.view',
+    name: 'View Security',
+    description:
+      'Open the Security page: the two-step sign-in policy and which members have it set up.',
+    module: 'Access Control',
+    page: 'Security',
+    action: 'view',
+  },
+  {
+    code: 'security.edit_policy',
+    name: 'Change Two-step Policy',
+    description:
+      'Choose who in the workspace must use two-step sign-in: nobody, admins, or everyone.',
+    module: 'Access Control',
+    page: 'Security',
+    action: 'edit',
+  },
+  {
+    code: 'security.reset_mfa',
+    name: 'Reset Member Two-step Sign-in',
+    description:
+      "Clear a member's authenticator and recovery codes (with a reason) so they set it up again. Needs a two-step-verified session.",
+    module: 'Access Control',
+    page: 'Security',
+    action: 'edit',
+  },
+
   // Access Control — Users
   {
     code: 'users.view',
@@ -638,33 +688,8 @@ const ROLES: RoleDef[] = [
     name: 'Tenant Admin',
     description:
       'Administers a single tenant: its organizations, users, roles, devices, mappings, integrations, recovery and sync. Manages its own tenant-scoped roles (with tenant-level permissions only). Excludes platform operations (tenant provisioning, infrastructure settings).',
-    match: (p) =>
-      ![
-        // Tenant provisioning / management is a platform (super-admin) operation.
-        'tenants.create',
-        'tenants.edit',
-        'tenants.delete',
-        'tenants.provision',
-        'tenants.verify',
-        'tenants.suspend',
-        'tenants.manage',
-        // Subscription plan administration is platform-only.
-        'plans.view',
-        'plans.create',
-        'plans.edit',
-        'plans.delete',
-        'subscriptions.manage',
-        // Super-Admin Platform (Phase 6) oversight is platform-only.
-        'platform.analytics',
-        'platform.audit',
-        'platform.health',
-        'platform.settings',
-        'platform.impersonate',
-        // Workspace switching is a super-admin-only platform power.
-        'workspaces.switch',
-        // Infrastructure settings are platform-only.
-        'settings.view',
-      ].includes(p.code),
+    // Everything except the platform-only set (shared with the roles service).
+    match: (p) => !PLATFORM_ONLY_PERMISSION_CODES.includes(p.code),
   },
   {
     code: 'VIEWER',

@@ -10,6 +10,8 @@ import {
   HttpStatus,
   Inject,
 } from '@nestjs/common';
+import { CreateRoleSchema, UpdateRoleSchema, SetPermissionsSchema } from './dto/roles.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { RolesService } from './roles.service.js';
 import { RequirePermissions, CurrentTenant } from '../auth/decorators.js';
@@ -44,7 +46,7 @@ export class RolesController {
   @Post()
   @RequirePermissions('roles.create')
   public create(
-    @Body()
+    @Body(zodBody(CreateRoleSchema))
     dto: { code?: string; name?: string; description?: string | null; permissionIds?: number[] },
     @CurrentTenant() tenant: TenantContext,
   ) {
@@ -55,7 +57,7 @@ export class RolesController {
   @RequirePermissions('roles.edit')
   public update(
     @Param('id') id: string,
-    @Body() dto: { name?: string; description?: string | null },
+    @Body(zodBody(UpdateRoleSchema)) dto: { name?: string; description?: string | null },
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.rolesService.update(Number(id), dto, tenant);
@@ -65,10 +67,13 @@ export class RolesController {
   @RequirePermissions('roles.assign_permissions')
   public setPermissions(
     @Param('id') id: string,
-    @Body() dto: { permissionIds?: number[] },
+    @Body(zodBody(SetPermissionsSchema))
+    dto: { permissionIds?: number[]; confirmSharedImpact?: boolean },
     @CurrentTenant() tenant: TenantContext,
   ) {
-    return this.rolesService.setPermissions(Number(id), dto?.permissionIds ?? [], tenant);
+    return this.rolesService.setPermissions(Number(id), dto?.permissionIds ?? [], tenant, {
+      confirmSharedImpact: dto?.confirmSharedImpact === true,
+    });
   }
 
   @Delete(':id')

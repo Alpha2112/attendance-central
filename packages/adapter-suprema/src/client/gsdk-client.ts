@@ -249,6 +249,12 @@ export class GsdkGatewayClient implements GatewayClient {
     });
   }
 
+  public async getTimeZoneOffset(deviceId: number): Promise<number> {
+    const res = await this.unary(this.timeClient, 'GetConfig', { deviceID: deviceId });
+    const config = (res['config'] ?? {}) as AnyRecord;
+    return Number(config['timeZone'] ?? 0);
+  }
+
   public close(): void {
     try {
       this.connectClient.close();

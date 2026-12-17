@@ -25,7 +25,8 @@ function mockDb(opts: {
   models?: string[];
 }) {
   h.dbQuery.mockImplementation(async (sql: string) => {
-    if (/FROM subscriptions s LEFT JOIN plans/i.test(sql)) return opts.sub ? [opts.sub] : [];
+    if (/FROM tenants t[\s\S]*LEFT JOIN subscriptions s[\s\S]*LEFT JOIN plans/i.test(sql))
+      return opts.sub ? [opts.sub] : [];
     if (/FROM plan_features WHERE plan_id/i.test(sql)) return opts.features ?? [];
     if (/COUNT\(\*\) AS n FROM devices/i.test(sql)) return [{ n: opts.devices ?? 0 }];
     if (/FROM users u JOIN organizations/i.test(sql)) return [{ n: opts.users ?? 0 }];
@@ -73,6 +74,30 @@ describe('resolve', () => {
     expect(e.features.manual_sync).toBe(true);
     expect(e.features.webhooks).toBe(false); // override disabled it
     expect(e.active).toBe(true);
+  });
+
+  it('a retired feature (manual_webhook_delivery) is never resolved, even if its plan row is on', async () => {
+    mockDb({
+      sub: {
+        plan_id: 3,
+        status: 'ACTIVE',
+        current_period_end: future,
+        override_features: JSON.stringify({ manual_webhook_delivery: true }),
+      },
+      features: [
+        { feature_code: 'manual_webhook_delivery', enabled: 1 },
+        { feature_code: 'punch_log_recovery', enabled: 1 },
+      ],
+    });
+    const e = await new EntitlementsService(db).resolve(5);
+    expect(e.features).not.toHaveProperty('manual_webhook_delivery');
+    expect(e.features.punch_log_recovery).toBe(true);
+  });
+
+  it('a grandfathered tenant gets every OFFERED feature, not retired ones', async () => {
+    mockDb({ sub: undefined });
+    const e = await new EntitlementsService(db).resolve(5);
+    expect(e.features).not.toHaveProperty('manual_webhook_delivery');
   });
 
   it('expired past grace → active false', async () => {
@@ -143,5 +168,148 @@ describe('assertions', () => {
   it('expired subscription blocks writes', async () => {
     mockDb({ sub: { plan_id: 1, status: 'ACTIVE', current_period_end: past } });
     await expect(new EntitlementsService(db).assertActive(5)).rejects.toThrow(/expired/i);
+  });
+});
+
+describe('entitlement 403s carry a machine-readable code', () => {
+  /** Resolve the `error` code off a thrown ForbiddenException's response body. */
+  const codeOf = async (p: Promise<unknown>): Promise<string | undefined> => {
+    try {
+      await p;
+    } catch (err) {
+      const res = (err as ForbiddenException).getResponse();
+      return typeof res === 'object' ? (res as any).error : undefined;
+    }
+    throw new Error('expected the promise to reject');
+  };
+
+  it('SUBSCRIPTION_EXPIRED when past grace', async () => {
+    mockDb({ sub: { plan_id: 1, status: 'ACTIVE', current_period_end: past } });
+    expect(await codeOf(new EntitlementsService(db).assertActive(5))).toBe('SUBSCRIPTION_EXPIRED');
+  });
+
+  it('FEATURE_NOT_IN_PLAN when the feature is disabled', async () => {
+    mockDb({
+      sub: { plan_id: 1, status: 'ACTIVE', current_period_end: future },
+      features: [{ feature_code: 'webhooks', enabled: 0 }],
+    });
+    expect(await codeOf(new EntitlementsService(db).assertFeature(5, 'webhooks'))).toBe(
+      'FEATURE_NOT_IN_PLAN',
+    );
+  });
+
+  it('USER_LIMIT_REACHED at the user cap', async () => {
+    mockDb({
+      sub: { plan_id: 1, status: 'ACTIVE', current_period_end: future, p_max_users: 2 },
+      users: 2,
+    });
+    expect(await codeOf(new EntitlementsService(db).assertCanAddUser(5))).toBe(
+      'USER_LIMIT_REACHED',
+    );
+  });
+
+  it('user seat count excludes platform-admin (SUPER_ADMIN) accounts', async () => {
+    mockDb({ users: 1 });
+    await new EntitlementsService(db).usage(5);
+    const sql = h.dbQuery.mock.calls
+      .map((c) => String(c[0]))
+      .find((s) => /FROM users u JOIN organizations/i.test(s))!;
+    expect(sql).toMatch(/NOT EXISTS/i);
+    expect(sql).toMatch(/r\.code = 'SUPER_ADMIN'/);
+  });
+
+  it('DEVICE_LIMIT_REACHED at the device cap', async () => {
+    mockDb({
+      sub: { plan_id: 1, status: 'ACTIVE', current_period_end: future, p_max_devices: 2 },
+      devices: 2,
+    });
+    expect(await codeOf(new EntitlementsService(db).assertCanAddDevice(5))).toBe(
+      'DEVICE_LIMIT_REACHED',
+    );
+  });
+
+  it('VENDOR_NOT_ALLOWED and DEVICE_MODEL_LIMIT_REACHED for device models', async () => {
+    mockDb({ sub: { plan_id: 1, status: 'ACTIVE', current_period_end: future } });
+    h.dbQuery.mockImplementationOnce(async () => [
+      {
+        plan_id: 1,
+        status: 'ACTIVE',
+        current_period_end: future,
+        override_allowed_vendors: JSON.stringify(['HIKVISION']),
+      },
+    ]);
+    expect(
+      await codeOf(new EntitlementsService(db).assertDeviceModelAllowed(5, 'SUPREMA', 'X')),
+    ).toBe('VENDOR_NOT_ALLOWED');
+
+    mockDb({
+      sub: { plan_id: 1, status: 'ACTIVE', current_period_end: future, p_model_limit: 1 },
+      models: ['HIKVISION:A'],
+    });
+    expect(
+      await codeOf(new EntitlementsService(db).assertDeviceModelAllowed(5, 'SUPREMA', 'B')),
+    ).toBe('DEVICE_MODEL_LIMIT_REACHED');
+  });
+});
+
+describe('platform suspension (WORKSPACE_SUSPENDED)', () => {
+  it('an active tenant with no subscription row (LEFT JOIN nulls) is grandfathered', async () => {
+    mockDb({ sub: { tenant_status: 'ACTIVE', status: null, plan_id: null } });
+    const e = await new EntitlementsService(db).resolve(5);
+    expect(e).toMatchObject({ hasSubscription: false, active: true, suspended: false });
+    expect(await new EntitlementsService(db).activeViolation(5)).toBeNull();
+  });
+
+  it('a suspended grandfathered tenant is still write-locked', async () => {
+    mockDb({ sub: { tenant_status: 'SUSPENDED', status: null, plan_id: null } });
+    const svc = new EntitlementsService(db);
+    const e = await svc.resolve(5);
+    expect(e).toMatchObject({ hasSubscription: false, suspended: true, tenantStatus: 'SUSPENDED' });
+    expect((await svc.activeViolation(5))?.error).toBe('WORKSPACE_SUSPENDED');
+    expect((await svc.userAddViolation(5))?.error).toBe('WORKSPACE_SUSPENDED');
+    expect((await svc.deviceAddViolation(5))?.error).toBe('WORKSPACE_SUSPENDED');
+  });
+
+  it('suspension outranks a healthy subscription (and expiry)', async () => {
+    mockDb({
+      sub: {
+        tenant_status: 'ARCHIVED',
+        plan_id: 1,
+        status: 'ACTIVE',
+        plan_code: 'PRO',
+        current_period_end: past,
+      },
+      features: [{ feature_code: 'export', enabled: 1 }],
+    });
+    const svc = new EntitlementsService(db);
+    const v = await svc.featureViolation(5, 'export');
+    expect(v).toMatchObject({ error: 'WORKSPACE_SUSPENDED', planCode: 'PRO' });
+    expect(v?.message).toMatch(/suspended/i);
+  });
+
+  it('reactivation (ACTIVE) lifts the lock with no other change', async () => {
+    mockDb({
+      sub: { tenant_status: 'ACTIVE', plan_id: 1, status: 'ACTIVE', current_period_end: future },
+    });
+    expect(await new EntitlementsService(db).activeViolation(5)).toBeNull();
+  });
+
+  it('FeatureGuard blocks a suspended tenant even without a plan', async () => {
+    const { FeatureGuard } = await import('../modules/entitlements/feature.guard.js');
+    mockDb({ sub: { tenant_status: 'SUSPENDED', status: null, plan_id: null } });
+    const guard = new FeatureGuard(
+      { getAllAndOverride: () => 'export' } as any,
+      new EntitlementsService(db),
+    );
+    const ctx = {
+      getHandler: () => null,
+      getClass: () => null,
+      switchToHttp: () => ({
+        getRequest: () => ({ user: { id: 1, tenantId: 5, scope: 'TENANT' } }),
+      }),
+    } as any;
+    await expect(guard.canActivate(ctx)).rejects.toMatchObject({
+      response: expect.objectContaining({ error: 'WORKSPACE_SUSPENDED' }),
+    });
   });
 });

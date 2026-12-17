@@ -14,10 +14,15 @@ export interface AuthUser {
   tenantSubdomain?: string | null;
 }
 
+/** Result of the password step: a session, or a two-step challenge to complete. */
+export type LoginOutcome =
+  | { kind: 'session'; user: AuthUser }
+  | { kind: 'mfa'; mode: 'enroll' | 'verify'; challenge: string };
+
 interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<LoginOutcome>;
   adoptSession: (token: string, user: AuthUser) => void;
   logout: () => void;
   refresh: () => Promise<void>;
@@ -26,6 +31,10 @@ interface AuthContextValue {
 }
 
 const TOKEN_KEY = 'auth_token';
+/** One-shot message shown on the sign-in page after a session was refused. */
+export const AUTH_NOTICE_KEY = 'auth_notice';
+/** API error code: a platform admin's session was not opened for this tenant workspace. */
+export const WORKSPACE_SWITCH_REQUIRED = 'WORKSPACE_SWITCH_REQUIRED';
 const COOKIE_MAX_AGE = 43200; // seconds; matches JWT default (12h)
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -76,6 +85,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         setUser((await res.json()) as AuthUser);
       } else {
+        // A platform admin's session from a sign-in on this tenant host is
+        // refused here; tell them why on the sign-in page.
+        if (res.status === 403) {
+          const body = await res.json().catch(() => null);
+          if (body?.error?.code === WORKSPACE_SWITCH_REQUIRED) {
+            try {
+              sessionStorage.setItem(AUTH_NOTICE_KEY, String(body.error.message || ''));
+            } catch {
+              /* ignore */
+            }
+          }
+        }
         clearToken();
         setUser(null);
       }
@@ -100,8 +121,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!res.ok) {
       throw new Error(data?.error?.message || data?.message || 'Login failed.');
     }
+    // Platform admins: password accepted, two-step code still required. No
+    // session exists yet, so nothing is stored.
+    if (data?.mfaRequired && data?.challenge) {
+      return {
+        kind: 'mfa',
+        mode: data.mfaRequired === 'enroll' ? 'enroll' : 'verify',
+        challenge: String(data.challenge),
+      } as LoginOutcome;
+    }
     setTokenCookie(data.token);
     setUser(data.user as AuthUser);
+    return { kind: 'session', user: data.user as AuthUser } as LoginOutcome;
   }, []);
 
   // Adopts a session minted elsewhere (Phase C cross-subdomain handoff): stores

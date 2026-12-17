@@ -13,9 +13,40 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  Lock,
+  ShieldAlert,
+  ArrowUpRight,
 } from 'lucide-react';
+import Link from 'next/link';
 import { useAuth } from '@/lib/auth';
 import { Can } from '@/components/can';
+import { useEntitlements, SUSPENDED_LOCK_TITLE } from '@/lib/entitlements';
+import {
+  RestrictionNotice,
+  restrictionFromError,
+  type Restriction,
+} from '@/components/feature-gate';
+
+/** An API failure: a decoded subscription restriction, or a plain message. */
+class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly restriction: Restriction | null,
+  ) {
+    super(message);
+  }
+}
+
+/** Throws an ApiError for a non-OK response (subscription 403s are decoded). */
+async function ensureOk(res: Response, fallback: string): Promise<void> {
+  if (res.ok) return;
+  const body = await res.json().catch(() => null);
+  const restriction = restrictionFromError(body);
+  throw new ApiError(
+    restriction?.message ?? body?.error?.message ?? body?.message ?? fallback,
+    restriction,
+  );
+}
 
 interface RoleLite {
   id: number;
@@ -29,6 +60,7 @@ interface UserRow {
   status: string;
   mustChangePassword: boolean;
   lastLoginAt: string | null;
+  mfaEnabled?: boolean;
   roles: RoleLite[];
   createdAt: string;
 }
@@ -77,6 +109,33 @@ function Overlay({ children, onClose }: { children: React.ReactNode; onClose: ()
 
 export default function UsersPage() {
   const { user: me, can } = useAuth();
+  const ent = useEntitlements();
+  // Plan state for user writes (the backend is authoritative). Tenants are
+  // blocked; a platform admin in a workspace may act past the plan — the API
+  // allows it and writes a SUBSCRIPTION_OVERRIDE audit entry.
+  const planExpired = !ent.isActive;
+  const seatCapReached = ent.limitReached('users');
+  const addBlockReason: 'expired' | 'limit' | null = planExpired
+    ? 'expired'
+    : seatCapReached
+      ? 'limit'
+      : null;
+  const addBlocked = addBlockReason != null && !ent.isPlatform;
+  // Expired: create / edit / activate / assign roles are blocked; access
+  // removal (deactivate, reset password, delete) stays available.
+  const writesBlocked = planExpired && !ent.isPlatform;
+  const addBlockedTitle =
+    addBlockReason === 'expired'
+      ? ent.isSuspended
+        ? SUSPENDED_LOCK_TITLE
+        : 'Your subscription has expired — renew to add users'
+      : `User limit reached (${ent.usageFor('users') ?? '?'}/${ent.limitFor('users') ?? '?'}) — upgrade to add more`;
+  const expiredTitle = ent.isSuspended
+    ? SUSPENDED_LOCK_TITLE
+    : 'Your subscription has expired — renew to make this change';
+  const [formRestriction, setFormRestriction] = useState<Restriction | null>(null);
+  // "Assign roles" opened by someone without users.edit → roles-only form.
+  const [rolesOnly, setRolesOnly] = useState(false);
   const [users, setUsers] = useState<UserRow[]>([]);
   const [roles, setRoles] = useState<RoleLite[]>([]);
   const [loading, setLoading] = useState(true);
@@ -134,12 +193,16 @@ export default function UsersPage() {
 
   const openCreate = () => {
     setEditing(null);
+    setRolesOnly(false);
     setForm({ fullName: '', email: '', password: '', status: 'ACTIVE', roleIds: [] });
     setFormError(null);
+    setFormRestriction(null);
     setShowForm(true);
   };
-  const openEdit = (u: UserRow) => {
+  const openEdit = (u: UserRow, opts: { rolesOnly?: boolean } = {}) => {
     setEditing(u);
+    setRolesOnly(!!opts.rolesOnly);
+    setFormRestriction(null);
     setForm({
       fullName: u.fullName,
       email: u.email,
@@ -160,36 +223,54 @@ export default function UsersPage() {
   const submitForm = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    setFormRestriction(null);
     setSaving(true);
+    let profileSaved = false;
     try {
       if (editing) {
-        const res = await fetch(`/api/users/${editing.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fullName: form.fullName, email: form.email, status: form.status }),
-        });
-        if (!res.ok) throw new Error((await res.json())?.error?.message || 'Update failed.');
+        if (!rolesOnly) {
+          const res = await fetch(`/api/users/${editing.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fullName: form.fullName,
+              email: form.email,
+              status: form.status,
+            }),
+          });
+          await ensureOk(res, 'Update failed.');
+          profileSaved = true;
+        }
         if (can('users.assign_roles')) {
-          await fetch(`/api/users/${editing.id}/roles`, {
+          const res = await fetch(`/api/users/${editing.id}/roles`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ roleIds: form.roleIds }),
           });
+          await ensureOk(res, 'Role update failed.');
         }
-        flash('User updated.', 'success');
+        flash(rolesOnly ? 'Roles updated.' : 'User updated.', 'success');
       } else {
         const res = await fetch('/api/users', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(form),
         });
-        if (!res.ok) throw new Error((await res.json())?.error?.message || 'Create failed.');
+        await ensureOk(res, 'Create failed.');
         flash('User created. They must change their password on first login.', 'success');
+        void ent.refresh(); // seat usage changed
       }
       setShowForm(false);
       await load();
     } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : 'Something went wrong.');
+      const msg = err instanceof Error ? err.message : 'Something went wrong.';
+      if (err instanceof ApiError && err.restriction) setFormRestriction(err.restriction);
+      else
+        setFormError(
+          // The profile saved but the roles didn't — say so instead of "updated".
+          profileSaved ? `Profile saved, but roles were not updated: ${msg}` : msg,
+        );
+      if (profileSaved) await load();
     } finally {
       setSaving(false);
     }
@@ -203,7 +284,7 @@ export default function UsersPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ newPassword: resetPassword }),
       });
-      if (!res.ok) throw new Error((await res.json())?.error?.message || 'Reset failed.');
+      await ensureOk(res, 'Reset failed.');
       flash(`Password reset for ${resetFor.fullName}.`, 'success');
       setResetFor(null);
       setResetPassword('');
@@ -219,7 +300,7 @@ export default function UsersPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ active: u.status !== 'ACTIVE' }),
       });
-      if (!res.ok) throw new Error((await res.json())?.error?.message || 'Update failed.');
+      await ensureOk(res, 'Update failed.');
       flash(`${u.fullName} ${u.status === 'ACTIVE' ? 'deactivated' : 'activated'}.`, 'success');
       await load();
     } catch (err: unknown) {
@@ -231,9 +312,10 @@ export default function UsersPage() {
     if (!deleteFor) return;
     try {
       const res = await fetch(`/api/users/${deleteFor.id}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error((await res.json())?.error?.message || 'Delete failed.');
+      await ensureOk(res, 'Delete failed.');
       flash(`${deleteFor.fullName} deleted.`, 'success');
       setDeleteFor(null);
+      void ent.refresh(); // seat usage changed
       await load();
     } catch (err: unknown) {
       flash(err instanceof Error ? err.message : 'Delete failed.', 'error');
@@ -281,12 +363,84 @@ export default function UsersPage() {
         <Can perm="users.create">
           <button
             onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 h-9 text-sm font-semibold text-primary-foreground hover:opacity-90"
+            disabled={addBlocked}
+            title={
+              addBlocked
+                ? addBlockedTitle
+                : addBlockReason && ent.isPlatform
+                  ? `Admin override: ${addBlockedTitle.split(' — ')[0]} — this action will be audited`
+                  : undefined
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 h-9 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <UserPlus className="h-4 w-4" /> Add New User
+            {addBlocked ? (
+              <Lock className="h-4 w-4" />
+            ) : addBlockReason && ent.isPlatform ? (
+              <ShieldAlert className="h-4 w-4" />
+            ) : (
+              <UserPlus className="h-4 w-4" />
+            )}{' '}
+            Add New User
           </button>
         </Can>
       </div>
+
+      {/* Plan seats — values come from the plan, never hardcoded */}
+      {ent.loaded &&
+        ent.entitlements?.hasSubscription &&
+        (() => {
+          const used = ent.usageFor('users');
+          const limit = ent.limitFor('users');
+          const over = limit != null && used != null && used > limit;
+          return (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-center gap-x-5 gap-y-1.5 ${
+                planExpired
+                  ? 'border-danger-500/40 bg-danger-500/5'
+                  : seatCapReached
+                    ? 'border-amber-500/40 bg-amber-500/5'
+                    : 'border-border bg-card'
+              }`}
+              role="status"
+            >
+              <span className="font-semibold text-foreground">
+                {ent.entitlements?.planName ?? ent.entitlements?.planCode ?? 'Plan'}
+              </span>
+              <span className="text-muted-foreground">
+                User seats{' '}
+                <strong className="text-foreground font-mono">
+                  {used ?? '—'} / {limit == null ? 'Unlimited' : limit}
+                </strong>
+              </span>
+              <span className="text-muted-foreground">
+                Inactive users count; platform administrators don’t.
+              </span>
+              {planExpired ? (
+                <span className="text-danger-600 dark:text-danger-400 font-medium">
+                  {ent.isSuspended ? 'Workspace suspended' : 'Subscription expired'} — you can still
+                  deactivate, reset or remove users.
+                </span>
+              ) : over ? (
+                <span className="text-amber-600 dark:text-amber-400 font-medium">
+                  Over your plan limit — existing users keep working; new users are blocked.
+                </span>
+              ) : seatCapReached ? (
+                <span className="text-amber-600 dark:text-amber-400 font-medium">
+                  User limit reached.
+                </span>
+              ) : null}
+              {(planExpired || seatCapReached) && (
+                <Link
+                  href="/billing"
+                  className="ml-auto inline-flex items-center gap-1 font-semibold text-primary hover:underline"
+                >
+                  {planExpired ? 'Renew subscription' : 'Upgrade plan'}
+                  <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              )}
+            </div>
+          );
+        })()}
 
       <div className="relative max-w-md">
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
@@ -305,6 +459,7 @@ export default function UsersPage() {
               <th className="text-left font-semibold px-4 py-3">Name</th>
               <th className="text-left font-semibold px-4 py-3">Roles</th>
               <th className="text-left font-semibold px-4 py-3">Status</th>
+              <th className="text-left font-semibold px-4 py-3">Two-step</th>
               <th className="text-left font-semibold px-4 py-3">Last Login</th>
               <th className="text-right font-semibold px-4 py-3">Actions</th>
             </tr>
@@ -312,13 +467,13 @@ export default function UsersPage() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={5} className="px-4 py-16 text-center text-muted-foreground">
+                <td colSpan={6} className="px-4 py-16 text-center text-muted-foreground">
                   <Loader2 className="h-5 w-5 animate-spin mx-auto" />
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-16 text-center text-muted-foreground text-xs">
+                <td colSpan={6} className="px-4 py-16 text-center text-muted-foreground text-xs">
                   No users found.
                 </td>
               </tr>
@@ -375,6 +530,15 @@ export default function UsersPage() {
                       {u.status === 'ACTIVE' ? 'Active' : 'Inactive'}
                     </span>
                   </td>
+                  <td className="px-4 py-3 text-xs">
+                    {u.mfaEnabled ? (
+                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-600">
+                        On
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">Off</span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-xs text-muted-foreground">
                     {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'Never'}
                   </td>
@@ -382,33 +546,50 @@ export default function UsersPage() {
                     <div className="flex items-center justify-end gap-1 text-muted-foreground">
                       <Can perm="users.edit">
                         <button
-                          title="Edit"
+                          title={writesBlocked ? expiredTitle : 'Edit'}
                           onClick={() => openEdit(u)}
-                          className="p-1.5 rounded hover:bg-muted hover:text-foreground"
+                          disabled={writesBlocked}
+                          className="p-1.5 rounded hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                         >
-                          <Pencil className="h-4 w-4" />
+                          {writesBlocked ? (
+                            <Lock className="h-4 w-4" />
+                          ) : (
+                            <Pencil className="h-4 w-4" />
+                          )}
                         </button>
                       </Can>
                       <Can perm="users.assign_roles">
                         <button
-                          title="Assign roles"
-                          onClick={() => openEdit(u)}
-                          className="p-1.5 rounded hover:bg-muted hover:text-foreground"
+                          title={writesBlocked ? expiredTitle : 'Assign roles'}
+                          onClick={() => openEdit(u, { rolesOnly: !can('users.edit') })}
+                          disabled={writesBlocked}
+                          className="p-1.5 rounded hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                         >
                           <ShieldCheck className="h-4 w-4" />
                         </button>
                       </Can>
-                      <Can perm="users.activate">
-                        <button
-                          title={u.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}
-                          onClick={() => toggleStatus(u)}
-                          className="p-1.5 rounded hover:bg-muted hover:text-foreground"
-                        >
-                          <Power
-                            className={`h-4 w-4 ${u.status === 'ACTIVE' ? 'text-emerald-500' : ''}`}
-                          />
-                        </button>
-                      </Can>
+                      {/* Deactivate stays available on an expired plan (it removes
+                          access); Activate is paused. Not offered on your own row. */}
+                      {me?.id !== u.id && (
+                        <Can perm="users.activate">
+                          <button
+                            title={
+                              u.status === 'ACTIVE'
+                                ? 'Deactivate'
+                                : writesBlocked
+                                  ? expiredTitle
+                                  : 'Activate'
+                            }
+                            onClick={() => toggleStatus(u)}
+                            disabled={writesBlocked && u.status !== 'ACTIVE'}
+                            className="p-1.5 rounded hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                          >
+                            <Power
+                              className={`h-4 w-4 ${u.status === 'ACTIVE' ? 'text-emerald-500' : ''}`}
+                            />
+                          </button>
+                        </Can>
+                      )}
                       <Can perm="users.reset_password">
                         <button
                           title="Reset password"
@@ -418,15 +599,17 @@ export default function UsersPage() {
                           <KeyRound className="h-4 w-4" />
                         </button>
                       </Can>
-                      <Can perm="users.delete">
-                        <button
-                          title="Delete"
-                          onClick={() => setDeleteFor(u)}
-                          className="p-1.5 rounded hover:bg-red-500/10 hover:text-red-500"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </Can>
+                      {me?.id !== u.id && (
+                        <Can perm="users.delete">
+                          <button
+                            title="Delete"
+                            onClick={() => setDeleteFor(u)}
+                            className="p-1.5 rounded hover:bg-red-500/10 hover:text-red-500"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </Can>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -441,7 +624,11 @@ export default function UsersPage() {
         <Overlay onClose={() => setShowForm(false)}>
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-base font-semibold text-foreground">
-              {editing ? 'Edit User' : 'Add New User'}
+              {rolesOnly
+                ? `Assign Roles — ${editing?.fullName ?? ''}`
+                : editing
+                  ? 'Edit User'
+                  : 'Add New User'}
             </h2>
             <button
               onClick={() => setShowForm(false)}
@@ -451,69 +638,84 @@ export default function UsersPage() {
             </button>
           </div>
           <form onSubmit={submitForm} className="space-y-3">
-            <div>
-              <label className="text-xs font-medium text-muted-foreground">Full name</label>
-              <input
-                className={inputCls}
-                value={form.fullName}
-                onChange={(e) => setForm({ ...form, fullName: e.target.value })}
-                required
-              />
-            </div>
-            <div>
-              <label className="text-xs font-medium text-muted-foreground">Email</label>
-              <input
-                type="email"
-                className={inputCls}
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-                required
-              />
-            </div>
-            {!editing && (
+            {!rolesOnly && (
+              <>
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">Full name</label>
+                  <input
+                    className={inputCls}
+                    value={form.fullName}
+                    onChange={(e) => setForm({ ...form, fullName: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">Email</label>
+                  <input
+                    type="email"
+                    className={inputCls}
+                    value={form.email}
+                    onChange={(e) => setForm({ ...form, email: e.target.value })}
+                    required
+                  />
+                </div>
+                {!editing && (
+                  <div>
+                    <label className="text-xs font-medium text-muted-foreground">
+                      Temporary password (min 8 chars)
+                    </label>
+                    <input
+                      type="text"
+                      className={inputCls}
+                      value={form.password}
+                      onChange={(e) => setForm({ ...form, password: e.target.value })}
+                      placeholder="They change it on first login"
+                      required
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">Status</label>
+                  <select
+                    className={inputCls}
+                    value={form.status}
+                    onChange={(e) => setForm({ ...form, status: e.target.value })}
+                  >
+                    <option value="ACTIVE">Active</option>
+                    <option value="INACTIVE">Inactive</option>
+                  </select>
+                </div>
+              </>
+            )}
+            {/* Roles are only editable with users.assign_roles — otherwise the
+                selection would be silently dropped on save. */}
+            {can('users.assign_roles') && (
               <div>
-                <label className="text-xs font-medium text-muted-foreground">
-                  Temporary password (min 8 chars)
-                </label>
-                <input
-                  type="text"
-                  className={inputCls}
-                  value={form.password}
-                  onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  placeholder="They change it on first login"
-                  required
-                />
+                <label className="text-xs font-medium text-muted-foreground">Roles</label>
+                <div className="mt-1 grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto rounded-lg border border-border p-2">
+                  {roles.map((r) => (
+                    <label
+                      key={r.id}
+                      className="flex items-center gap-2 text-sm cursor-pointer rounded px-1.5 py-1 hover:bg-muted/40"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={form.roleIds.includes(r.id)}
+                        onChange={() => toggleRole(r.id)}
+                      />
+                      {r.name}
+                    </label>
+                  ))}
+                </div>
               </div>
             )}
-            <div>
-              <label className="text-xs font-medium text-muted-foreground">Status</label>
-              <select
-                className={inputCls}
-                value={form.status}
-                onChange={(e) => setForm({ ...form, status: e.target.value })}
-              >
-                <option value="ACTIVE">Active</option>
-                <option value="INACTIVE">Inactive</option>
-              </select>
-            </div>
-            <div>
-              <label className="text-xs font-medium text-muted-foreground">Roles</label>
-              <div className="mt-1 grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto rounded-lg border border-border p-2">
-                {roles.map((r) => (
-                  <label
-                    key={r.id}
-                    className="flex items-center gap-2 text-sm cursor-pointer rounded px-1.5 py-1 hover:bg-muted/40"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={form.roleIds.includes(r.id)}
-                      onChange={() => toggleRole(r.id)}
-                    />
-                    {r.name}
-                  </label>
-                ))}
-              </div>
-            </div>
+            {formRestriction && (
+              <RestrictionNotice
+                kind={formRestriction.kind}
+                message={formRestriction.message}
+                className="p-4"
+              />
+            )}
             {formError && <p className="text-xs text-red-500">{formError}</p>}
             <div className="flex justify-end gap-2 pt-1">
               <button
@@ -529,7 +731,7 @@ export default function UsersPage() {
                 className="h-9 px-4 rounded-lg bg-primary text-primary-foreground text-sm font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center gap-2"
               >
                 {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-                {editing ? 'Save changes' : 'Create user'}
+                {rolesOnly ? 'Save roles' : editing ? 'Save changes' : 'Create user'}
               </button>
             </div>
           </form>

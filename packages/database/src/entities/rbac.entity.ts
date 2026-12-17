@@ -12,6 +12,16 @@ export interface UserEntity extends RowDataPacket {
   email_verified_at: Date | null;
   must_change_password: number; // 0 | 1
   last_login_at: Date | null;
+  // Two-step verification (migration 040). Never returned by any API view.
+  mfa_secret_enc?: string | null;
+  mfa_enabled_at?: Date | null;
+  mfa_last_step?: number | null;
+  mfa_recovery_hashes?: string | null;
+  mfa_pending_secret_enc?: string | null;
+  mfa_failed_attempts?: number;
+  mfa_locked_until?: Date | null;
+  /** Sessions issued before this are refused (sign out everywhere). */
+  sessions_valid_after?: Date | null;
   created_at: Date;
   updated_at: Date;
 }

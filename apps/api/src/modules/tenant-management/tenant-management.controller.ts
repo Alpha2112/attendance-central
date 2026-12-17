@@ -21,6 +21,16 @@ import {
   type LifecycleDto,
   type BulkTenantDto,
 } from './dto/tenant-management.dto.js';
+import {
+  ProvisionTenantSchema,
+  VerifyTenantSchema,
+  LifecycleSchema,
+  BulkTenantSchema,
+  SetVerifiedSchema,
+  SubdomainBodySchema,
+  DomainBodySchema,
+} from './dto/tenant-management.schema.js';
+import { zodBody } from '../common/zod-validation.pipe.js';
 
 @ApiTags('Tenant Management')
 @ApiBearerAuth()
@@ -74,7 +84,10 @@ export class TenantManagementController {
   @RequirePermissions('tenants.provision')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Provision a new tenant (+ admin invite, optional direct verify)' })
-  public provision(@Body() dto: ProvisionTenantDto, @CurrentUser() user: AuthUser) {
+  public provision(
+    @Body(zodBody(ProvisionTenantSchema)) dto: ProvisionTenantDto,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.service.provision(user, dto);
   }
 
@@ -84,7 +97,7 @@ export class TenantManagementController {
   @ApiOperation({ summary: 'Directly verify or reject a tenant (audited)' })
   public verify(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: VerifyTenantDto,
+    @Body(zodBody(VerifyTenantSchema)) dto: VerifyTenantDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.verify(user, id, dto);
@@ -95,7 +108,7 @@ export class TenantManagementController {
   @HttpCode(HttpStatus.OK)
   public activate(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: LifecycleDto,
+    @Body(zodBody(LifecycleSchema)) dto: LifecycleDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setLifecycle(user, id, 'activate', dto?.note);
@@ -106,7 +119,7 @@ export class TenantManagementController {
   @HttpCode(HttpStatus.OK)
   public suspend(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: LifecycleDto,
+    @Body(zodBody(LifecycleSchema)) dto: LifecycleDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setLifecycle(user, id, 'suspend', dto?.note);
@@ -117,7 +130,7 @@ export class TenantManagementController {
   @HttpCode(HttpStatus.OK)
   public reactivate(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: LifecycleDto,
+    @Body(zodBody(LifecycleSchema)) dto: LifecycleDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setLifecycle(user, id, 'reactivate', dto?.note);
@@ -128,7 +141,7 @@ export class TenantManagementController {
   @HttpCode(HttpStatus.OK)
   public archive(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: LifecycleDto,
+    @Body(zodBody(LifecycleSchema)) dto: LifecycleDto,
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setLifecycle(user, id, 'archive', dto?.note);
@@ -157,7 +170,7 @@ export class TenantManagementController {
   public setUserEmailVerified(
     @Param('id', ParseIntPipe) id: number,
     @Param('userId', ParseIntPipe) userId: number,
-    @Body() dto: { verified?: boolean },
+    @Body(zodBody(SetVerifiedSchema)) dto: { verified?: boolean },
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setUserEmailVerified(user, id, userId, dto?.verified !== false);
@@ -167,7 +180,7 @@ export class TenantManagementController {
   @RequirePermissions('tenants.manage')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Bulk tenant operation (activate/suspend/archive/verify)' })
-  public bulk(@Body() dto: BulkTenantDto, @CurrentUser() user: AuthUser) {
+  public bulk(@Body(zodBody(BulkTenantSchema)) dto: BulkTenantDto, @CurrentUser() user: AuthUser) {
     return this.service.bulk(user, dto);
   }
 
@@ -192,7 +205,7 @@ export class TenantManagementController {
   @ApiOperation({ summary: "Set or change a tenant's subdomain (super-admin)" })
   public setSubdomain(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: { subdomain?: string },
+    @Body(zodBody(SubdomainBodySchema)) dto: { subdomain?: string },
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setSubdomain(user, id, dto?.subdomain ?? '');
@@ -204,7 +217,7 @@ export class TenantManagementController {
   @ApiOperation({ summary: "Register a tenant's custom domain (returns DNS TXT record)" })
   public setCustomDomain(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: { domain?: string },
+    @Body(zodBody(DomainBodySchema)) dto: { domain?: string },
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.setCustomDomain(user, id, dto?.domain ?? '');

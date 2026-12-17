@@ -64,10 +64,14 @@ describe('PunchesController', () => {
   });
 
   it('should trigger real hardware event sync from Hikvision terminal', async () => {
-    const syncRes = await controller.syncFromDevice('DEV-HQ-HIK01');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const tenant = { userId: 1, scope: 'TENANT', tenantId: 11, organizationId: 21 } as any;
+    const syncRes = await controller.syncFromDevice('DEV-HQ-HIK01', tenant);
     expect(syncRes.success).toBe(true);
     expect(syncRes.syncedCount).toBe(30);
     expect(syncRes.deviceCode).toBe('DEV-HQ-HIK01');
+    // The caller's tenant is forwarded so the service can enforce isolation.
+    expect(service.syncFromDevice).toHaveBeenCalledWith('DEV-HQ-HIK01', tenant);
   });
 
   it('should simulate/ingest a test punch event', async () => {

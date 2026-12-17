@@ -15,7 +15,12 @@ export interface Ed25519PublicKeyMaterial {
   base64: string;
 }
 
-const DEFAULT_MASTER_KEY = 'techive-dev-webhook-master-key-change-me';
+/**
+ * Known-insecure dev default. The signer refuses to construct in production with
+ * this value (fails closed) so real deliveries are never signed with a public key.
+ */
+export const INSECURE_WEBHOOK_MASTER_KEY_DEFAULT = 'techive-dev-webhook-master-key-change-me';
+const DEFAULT_MASTER_KEY = INSECURE_WEBHOOK_MASTER_KEY_DEFAULT;
 
 // PKCS#8 prefix for a raw 32-byte Ed25519 private seed (RFC 8410).
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
@@ -38,7 +43,15 @@ export class WebhookSigner {
   private readonly masterKey: string;
 
   constructor(masterKey?: string) {
-    this.masterKey = masterKey || process.env['WEBHOOK_SIGNING_MASTER_KEY'] || DEFAULT_MASTER_KEY;
+    const key = masterKey || process.env['WEBHOOK_SIGNING_MASTER_KEY'] || DEFAULT_MASTER_KEY;
+    // Fail CLOSED: never sign real deliveries in production with the public dev key.
+    if (process.env['NODE_ENV'] === 'production' && key === DEFAULT_MASTER_KEY) {
+      throw new Error(
+        'Refusing to initialize the webhook signer in production with the default ' +
+          'WEBHOOK_SIGNING_MASTER_KEY. Set a strong, unique value in the environment.',
+      );
+    }
+    this.masterKey = key;
   }
 
   /** Hex HMAC-SHA256 secret for an integration (shared secret the receiver also holds). */

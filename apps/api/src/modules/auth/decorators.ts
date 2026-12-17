@@ -27,8 +27,16 @@ export const RequirePermissions = (...permissions: string[]) =>
  * this; every other mutation is blocked by ImpersonationReadOnlyGuard.
  */
 export const ALLOW_DURING_IMPERSONATION_KEY = 'allowDuringImpersonation';
-export const AllowDuringImpersonation = () =>
-  SetMetadata(ALLOW_DURING_IMPERSONATION_KEY, true);
+export const AllowDuringImpersonation = () => SetMetadata(ALLOW_DURING_IMPERSONATION_KEY, true);
+
+/**
+ * Lets a route run on any workspace host without the platform-admin workspace
+ * binding check in WorkspaceContextGuard. Used only by the routes a session
+ * needs to LEAVE a workspace it may not act in: issuing a handoff ticket (the
+ * audited switcher / post-login redirect) and signing out.
+ */
+export const ANY_WORKSPACE_KEY = 'anyWorkspace';
+export const AnyWorkspace = () => SetMetadata(ANY_WORKSPACE_KEY, true);
 
 /** Injects the authenticated user attached by JwtAuthGuard. */
 export const CurrentUser = createParamDecorator(

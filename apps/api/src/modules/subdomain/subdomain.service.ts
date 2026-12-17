@@ -85,9 +85,13 @@ export class SubdomainService {
     const s = this.normalize(subdomain);
     if (!s) throw new BadRequestException('A subdomain is required.');
     if (s.length < SubdomainService.MIN_LENGTH)
-      throw new BadRequestException(`Subdomain must be at least ${SubdomainService.MIN_LENGTH} characters.`);
+      throw new BadRequestException(
+        `Subdomain must be at least ${SubdomainService.MIN_LENGTH} characters.`,
+      );
     if (s.length > SubdomainService.MAX_LENGTH)
-      throw new BadRequestException(`Subdomain must be at most ${SubdomainService.MAX_LENGTH} characters.`);
+      throw new BadRequestException(
+        `Subdomain must be at most ${SubdomainService.MAX_LENGTH} characters.`,
+      );
     if (!SubdomainService.FORMAT.test(s))
       throw new BadRequestException(
         'Subdomain may contain only lowercase letters, numbers and hyphens, and cannot start or end with a hyphen.',

@@ -159,13 +159,13 @@ export default function TenantProfilePage() {
           className={`fixed top-5 right-5 z-50 px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-medium border ${
             toast.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              : 'bg-danger-950/90 border-danger-500/50 text-danger-200'
           }`}
         >
           {toast.type === 'success' ? (
             <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           ) : (
-            <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
+            <AlertCircle className="h-4 w-4 text-danger-400 shrink-0" />
           )}
           {toast.text}
         </div>
@@ -207,13 +207,13 @@ function SubscriptionCard() {
       <div className="py-1">
         <div className="flex justify-between text-[11px] mb-0.5">
           <span className="text-muted-foreground">{label}</span>
-          <span className={over ? 'text-rose-500 font-semibold' : 'text-foreground'}>
+          <span className={over ? 'text-danger-500 font-semibold' : 'text-foreground'}>
             {used} / {max == null ? '∞' : max}
           </span>
         </div>
         <div className="h-1.5 rounded-full bg-muted overflow-hidden">
           <div
-            className={`h-full ${over ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
+            className={`h-full ${over ? 'bg-danger-500' : pct >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
             style={{ width: `${max == null ? 0 : pct}%` }}
           />
         </div>

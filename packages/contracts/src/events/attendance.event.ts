@@ -12,7 +12,9 @@ export const AttendanceEventSchema = z.object({
   deviceSerialNumber: z.string().optional(),
   vendor: z.nativeEnum(DeviceVendor).or(z.string()),
   rawLogId: z.number().int().positive().optional(),
-  punchTime: z.string().datetime(),
+  // The terminal's own clock reading; may carry the terminal's UTC offset
+  // (e.g. 2026-12-16T18:49:12+03:00). punchTimeUtc is the instant.
+  punchTime: z.string().datetime({ offset: true }),
   punchTimeUtc: z.string().datetime(),
   deviceTimestamp: z.string().datetime().optional(),
   receivedAt: z.string().datetime(),

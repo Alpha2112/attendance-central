@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { DatabaseClient } from '@attendance/database';
 import { type AuthUser } from '../auth/auth.types.js';
-import { FEATURE_CODES } from '../entitlements/entitlements.service.js';
+import { FEATURE_CODES, RETIRED_FEATURE_CODES } from '../entitlements/entitlements.service.js';
 
 export interface PlanDto {
   code?: string;
@@ -28,6 +28,11 @@ export interface PlanDto {
   features?: Record<string, boolean>;
 }
 
+/** A plan a tenant may see / buy / request: public and ACTIVE (not hidden, not archived). */
+export function isPurchasablePlan(p: { is_public?: unknown; status?: unknown }): boolean {
+  return Number(p.is_public) === 1 && String(p.status) === 'ACTIVE';
+}
+
 @Injectable()
 export class PlansService {
   constructor(@Inject(DatabaseClient) private readonly db: DatabaseClient) {}
@@ -44,7 +49,10 @@ export class PlansService {
       [planId],
     )) as any[];
     const out: Record<string, boolean> = Object.fromEntries(FEATURE_CODES.map((f) => [f, false]));
-    for (const r of rows) out[r.feature_code] = Number(r.enabled) === 1;
+    for (const r of rows) {
+      if (RETIRED_FEATURE_CODES.has(r.feature_code)) continue; // kept in DB, not offered
+      out[r.feature_code] = Number(r.enabled) === 1;
+    }
     return out;
   }
 
@@ -83,9 +91,17 @@ export class PlansService {
     return Promise.all(plans.map(async (p) => this.view(p, await this.featuresFor(p.id))));
   }
 
-  public async get(id: number): Promise<Record<string, unknown>> {
+  /**
+   * With a `user` (the HTTP route) visibility matches `list`: a hidden or retired
+   * plan is a 404 to non-platform callers. Internal calls (create/update/remove,
+   * already platform-asserted) omit `user` and see every plan.
+   */
+  public async get(id: number, user?: AuthUser): Promise<Record<string, unknown>> {
     const rows = (await this.db.query('SELECT * FROM plans WHERE id = ? LIMIT 1', [id])) as any[];
-    if (!rows[0]) throw new NotFoundException(`Plan ${id} not found`);
+    const hidden = !!user && user.scope !== 'PLATFORM' && !!rows[0] && !isPurchasablePlan(rows[0]);
+    if (!rows[0] || hidden) {
+      throw new NotFoundException(`Plan ${id} not found`);
+    }
     return this.view(rows[0], await this.featuresFor(id));
   }
 

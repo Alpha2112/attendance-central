@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { status as GrpcStatus } from '@grpc/grpc-js';
 import {
   SupremaDeviceAdapter,
+  assertGatewayTransportAllowed,
   EventCodeCatalog,
   isPunchEvent,
   mapTnaKeyToPunchType,
@@ -305,5 +306,58 @@ describe('Suprema G-SDK Adapter Suite', () => {
       expect(received).toContain('EMP-7788'); // missed punch reconciled
       adapter.close();
     });
+  });
+});
+
+describe('Production hardening', () => {
+  it('reads the terminal’s own UTC offset through the gateway', async () => {
+    const fake = new FakeGatewayClient() as FakeGatewayClient & {
+      getTimeZoneOffset?: (id: number) => Promise<number>;
+    };
+    fake.getTimeZoneOffset = async () => 10800;
+    expect(await makeAdapter(fake).getTerminalUtcOffsetSeconds(sampleDevice)).toBe(10800);
+  });
+
+  it('ignores an impossible offset and a client without support', async () => {
+    const bad = new FakeGatewayClient() as FakeGatewayClient & {
+      getTimeZoneOffset?: (id: number) => Promise<number>;
+    };
+    bad.getTimeZoneOffset = async () => 999_999;
+    expect(await makeAdapter(bad).getTerminalUtcOffsetSeconds(sampleDevice)).toBeNull();
+    expect(
+      await makeAdapter(new FakeGatewayClient()).getTerminalUtcOffsetSeconds(sampleDevice),
+    ).toBeNull();
+  });
+
+  it('requires a pinned TLS gateway in production unless explicitly opted out', () => {
+    expect(() => assertGatewayTransportAllowed(undefined, { NODE_ENV: 'production' })).toThrow(
+      /SUPREMA_GATEWAY_CA_CERT/,
+    );
+    expect(() =>
+      assertGatewayTransportAllowed(undefined, {
+        NODE_ENV: 'production',
+        SUPREMA_GATEWAY_ALLOW_INSECURE: 'true',
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertGatewayTransportAllowed('/certs/ca.crt', { NODE_ENV: 'production' }),
+    ).not.toThrow();
+    expect(() =>
+      assertGatewayTransportAllowed(undefined, { NODE_ENV: 'development' }),
+    ).not.toThrow();
+  });
+});
+
+describe('Connection test error wording', () => {
+  it('turns a raw CANCELLED from the gateway into a plain "could not reach the terminal"', async () => {
+    const fake = new FakeGatewayClient();
+    fake.connectDevice = async () => {
+      throw Object.assign(new Error('1 CANCELLED: Call cancelled'), { code: GrpcStatus.CANCELLED });
+    };
+    fake.getDeviceList = async () => [];
+    const r = await makeAdapter(fake).testConnection({ ...sampleDevice, host: '192.168.1.30' });
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/could not reach the terminal at 192\.168\.1\.30:51211/);
+    expect(r.error).not.toMatch(/CANCELLED/);
   });
 });
