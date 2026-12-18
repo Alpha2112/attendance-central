@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { FakeSessions } from './helpers/fake-sessions.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { UnauthorizedException } from '@nestjs/common';
 
@@ -41,7 +42,7 @@ function svc() {
       return [{ subdomain: ACCOUNTS[email]!.sub }];
     }),
   } as any;
-  const s = new AuthService(db, config, audit, {} as any);
+  const s = new AuthService(db, config, audit, {} as any, undefined, new FakeSessions() as any);
   const idOf = (email: string) => Object.keys(ACCOUNTS).indexOf(email) + 1;
   (s as any).users = {
     findByEmail: vi.fn(async (email: string) => {

@@ -20,6 +20,8 @@ export interface UserEntity extends RowDataPacket {
   mfa_pending_secret_enc?: string | null;
   mfa_failed_attempts?: number;
   mfa_locked_until?: Date | null;
+  /** A platform administrator turned off their own two-step (migration 048). */
+  mfa_opted_out_at?: Date | null;
   /** Sessions issued before this are refused (sign out everywhere). */
   sessions_valid_after?: Date | null;
   created_at: Date;

@@ -102,7 +102,7 @@ export class SecurityController {
     const r = await this.mfa.confirmAuthenticator(me, dto.code, ctxOf(req));
     return {
       recoveryCodes: r.recoveryCodes,
-      ...(await this.auth.reissueSession(me, { mfa: true })),
+      ...(await this.auth.reissueSession(me, { mfa: true }, ctxOf(req))),
     };
   }
 
@@ -130,7 +130,7 @@ export class SecurityController {
     @Req() req: ReqLike,
   ) {
     await this.mfa.disable(me, dto.password, dto.code, ctxOf(req));
-    return this.auth.reissueSession(me, { mfa: false });
+    return this.auth.reissueSession(me, { mfa: false }, ctxOf(req));
   }
 
   // ---- Workspace policy + members -----------------------------------------

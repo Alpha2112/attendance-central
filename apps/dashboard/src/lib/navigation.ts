@@ -15,6 +15,7 @@ import {
   Users,
   ShieldCheck,
   KeyRound,
+  MonitorSmartphone,
 } from 'lucide-react';
 import type React from 'react';
 
@@ -165,5 +166,12 @@ export const APP_PAGES: AppPage[] = [
     icon: KeyRound,
     group: 'Account',
     keywords: '2fa mfa totp authenticator qr recovery codes',
+  },
+  {
+    name: 'Your sessions (my account)',
+    href: '/account/sessions',
+    icon: MonitorSmartphone,
+    group: 'Account',
+    keywords: 'sessions devices browsers sign out signed in logout',
   },
 ];

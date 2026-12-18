@@ -104,15 +104,15 @@ describe('production secret enforcement (fail closed)', () => {
     });
   }
 
-  it('production refuses to switch off platform two-step verification', () => {
-    expect(() =>
-      loadAppConfig({ NODE_ENV: 'production', ...strong, PLATFORM_MFA_REQUIRED: 'false' }),
-    ).toThrow(/PLATFORM_MFA_REQUIRED=false/);
-    // Unset is accepted in production (the API always enforces it there).
+  it('production accepts platform two-step verification off (the platform setting decides)', () => {
+    expect(
+      loadAppConfig({ NODE_ENV: 'production', ...strong, PLATFORM_MFA_REQUIRED: 'false' })
+        .PLATFORM_MFA_REQUIRED,
+    ).toBe(false);
     expect(() => loadAppConfig({ NODE_ENV: 'production', ...strong })).not.toThrow();
   });
 
-  it('two-step verification can be switched off outside production only', () => {
+  it('PLATFORM_MFA_REQUIRED: true locks it on; unset/false leave it to the setting', () => {
     expect(
       loadAppConfig({ NODE_ENV: 'development', PLATFORM_MFA_REQUIRED: 'false' })
         .PLATFORM_MFA_REQUIRED,

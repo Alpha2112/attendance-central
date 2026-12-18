@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ArrowRight, Loader2, ShieldCheck, Signature, Layers } from 'lucide-react';
-import { AUTH_NOTICE_KEY, useAuth } from '@/lib/auth';
+import { AUTH_NOTICE_KEY, forgetLocalSession, useAuth } from '@/lib/auth';
 import { MfaStep } from '@/components/mfa-step';
 import { classifyHost, rootDomainOf, type HostKind } from '@/lib/host';
 import { Brand, PublicShell, ThemeToggle, useHomeHref } from '@/components/marketing/site-chrome';
@@ -80,6 +80,7 @@ export default function LoginPage() {
   const [resent, setResent] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [capsLock, setCapsLock] = useState(false);
+  const [remember, setRemember] = useState(false);
   const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
   const { kind, workspaceName, registerHref } = useSignInContext();
@@ -117,7 +118,7 @@ export default function LoginPage() {
       // The API only accepts accounts that belong to this page's workspace
       // (a tenant's own members on its page, platform admins on the admin
       // page); everyone is accepted on the central sign-in page.
-      const outcome = await login(email.trim(), password);
+      const outcome = await login(email.trim(), password, remember);
       if (outcome.kind === 'mfa') {
         // Two-step sign-in: the second step completes the sign-in.
         setPassword('');
@@ -137,8 +138,15 @@ export default function LoginPage() {
   // On a tenant/admin/auth host, hand the session to the right workspace.
   const enterWorkspace = async () => {
     const url = await handoffUrl();
-    if (url) window.location.href = url;
-    else router.replace('/');
+    if (url) {
+      // The central sign-in hosts (apex / www / auth) only broker the sign-in:
+      // the workspace receives its own session through the one-time ticket, so
+      // drop this host's copy. Otherwise signing out of the workspace would
+      // leave a live session here, and this sign-in page would bounce away.
+      const here = classifyHost(window.location.host).kind;
+      if (here === 'landing' || here === 'auth') forgetLocalSession();
+      window.location.href = url;
+    } else router.replace('/');
   };
 
   const resend = async () => {
@@ -186,6 +194,7 @@ export default function LoginPage() {
                 <MfaStep
                   mode={mfa.mode}
                   challenge={mfa.challenge}
+                  remember={remember}
                   onSession={(r) => adoptSession(r.token, r.user)}
                   onDone={() => void enterWorkspace()}
                   onRestart={() => {
@@ -250,6 +259,22 @@ export default function LoginPage() {
                         Caps Lock is on.
                       </p>
                     )}
+                  </div>
+
+                  <div>
+                    <label className="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={remember}
+                        onChange={(e) => setRemember(e.target.checked)}
+                        className="h-4 w-4 rounded border-border accent-primary"
+                        aria-describedby="remember-hint"
+                      />
+                      Remember this device for 30 days
+                    </label>
+                    <p id="remember-hint" className="ml-6 mt-0.5 text-[11px] text-muted-foreground">
+                      Skips the two-step code on this browser. Don’t tick this on a shared computer.
+                    </p>
                   </div>
 
                   <div id="signin-status" aria-live="polite" className="space-y-2">

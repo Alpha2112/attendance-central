@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { classifyHost } from '@/lib/host';
 import { clientIpFrom, proxySharedSecret, signedContextHeaders } from '@/lib/proxy-signing';
+import {
+  DEVICE_TRUST_COOKIE,
+  extractDeviceTrust,
+  forwardsDeviceTrust,
+  isSignInPath,
+} from '@/lib/device-trust';
 
 /**
  * Centralized API proxy. Forwards every /api/* dashboard call to the backend
@@ -54,6 +60,19 @@ async function proxy(request: NextRequest, segments: string[]): Promise<NextResp
     ),
   );
 
+  // The browser's User-Agent, so "Your sessions" and the audit log name the real
+  // browser instead of this proxy. Display-only (the browser's own claim, never
+  // trusted for access decisions), so it is not part of the signed context.
+  const userAgent = request.headers.get('user-agent');
+  if (userAgent) headers['user-agent'] = userAgent.slice(0, 255);
+
+  // "Remember this device": the HttpOnly cookie's secrets, for the auth calls
+  // only (sign-in checks them; "Your sessions" marks this browser's device).
+  const trustCookie = request.cookies.get(DEVICE_TRUST_COOKIE)?.value;
+  if (trustCookie && forwardsDeviceTrust(segments)) {
+    headers['x-device-trust'] = trustCookie.slice(0, 1000);
+  }
+
   // Forward the browser's origin (the workspace host the user is actually on) so
   // the backend can build same-origin redirect URLs — e.g. the simulated payment
   // checkout/callback must stay on this host so the session cookie travels along.
@@ -80,11 +99,25 @@ async function proxy(request: NextRequest, segments: string[]): Promise<NextResp
 
   try {
     const res = await fetch(target, { method, headers, body, cache: 'no-store' });
-    const text = await res.text();
-    return new NextResponse(text, {
+    let text = await res.text();
+    // A sign-in that remembered this browser: move the secret out of the body
+    // (page scripts never see it) into the HttpOnly cookie.
+    let cookie: ReturnType<typeof extractDeviceTrust>['cookie'] = null;
+    if (method === 'POST' && res.ok && isSignInPath(segments)) {
+      const proto =
+        request.headers.get('x-forwarded-proto') || request.nextUrl.protocol.replace(':', '');
+      ({ body: text, cookie } = extractDeviceTrust(text, {
+        existing: trustCookie,
+        host: request.headers.get('host'),
+        secure: proto === 'https',
+      }));
+    }
+    const out = new NextResponse(text, {
       status: res.status,
       headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
     });
+    if (cookie) out.cookies.set(cookie.name, cookie.value, cookie.options);
+    return out;
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Upstream request failed';
     return NextResponse.json({ error: message }, { status: 502 });

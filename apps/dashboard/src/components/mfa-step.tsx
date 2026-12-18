@@ -29,7 +29,10 @@ export function MfaStep({
   onSession,
   onDone,
   onRestart,
+  remember = false,
 }: {
+  /** "Remember this device" was ticked on the password step. */
+  remember?: boolean;
   mode: 'enroll' | 'verify';
   challenge: string;
   onSession: (s: Session) => void;
@@ -70,12 +73,17 @@ export function MfaStep({
       if (mode === 'enroll') {
         const r = await post<Session & { recoveryCodes: string[] }>(
           '/api/auth/mfa/enroll/confirm',
-          { challenge, code },
+          remember ? { challenge, code, remember: true } : { challenge, code },
         );
         setPending({ token: r.token, user: r.user });
         setRecovery(r.recoveryCodes);
       } else {
-        onSession(await post<Session>('/api/auth/mfa/verify', { challenge, code }));
+        onSession(
+          await post<Session>(
+            '/api/auth/mfa/verify',
+            remember ? { challenge, code, remember: true } : { challenge, code },
+          ),
+        );
         onDone();
       }
     } catch (err) {
@@ -172,6 +180,12 @@ export function MfaStep({
         autoFocus
         required
       />
+      {remember && (
+        <p className="text-[11px] text-muted-foreground">
+          This browser will be remembered for 30 days — you will not be asked for a code here until
+          then.
+        </p>
+      )}
       {error && <p className="text-xs text-red-500">{error}</p>}
       <button type="submit" disabled={busy || (mode === 'enroll' && !setup)} className={button}>
         {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}

@@ -19,6 +19,8 @@ import { TokensService } from '../tokens/tokens.service.js';
 import { MailerService } from '../mailer/mailer.service.js';
 import { SubdomainService } from '../subdomain/subdomain.service.js';
 import { type TenantContext } from '../auth/auth.types.js';
+import { revokeUserSessions } from '../auth/sessions.service.js';
+import { recordSecurityNotice } from '../auth/security-notices.js';
 
 /** Minimal transaction-connection shape (avoids a direct mysql2 type dependency). */
 type Cx = { query(sql: string, params?: unknown[]): Promise<any> };
@@ -292,6 +294,9 @@ export class RegistrationService {
     }
     const passwordHash = await hashPassword(password);
     await this.users.update(userId, { passwordHash, mustChangePassword: false });
+    // Whoever knew the old password is signed out everywhere.
+    await revokeUserSessions(this.db, userId, 'PASSWORD_RESET');
+    await recordSecurityNotice(this.db, { userId, kind: 'PASSWORD_RESET' });
     this.logger.info({ userId }, 'Password reset via token');
     return { ok: true, message: 'Your password has been updated. You can now sign in.' };
   }

@@ -15,6 +15,8 @@ export interface JwtPayload {
   ws?: string;
   /** True when the session passed two-step verification. */
   mfa?: boolean;
+  /** Server-side session id (auth_sessions.sid). Required since migration 043. */
+  sid?: string;
   iat: number;
   exp: number;
 }
@@ -36,7 +38,7 @@ function sign(input: string, secret: string): string {
 }
 
 export function signJwt(
-  payload: { sub: number; email: string; ws?: string | null; mfa?: boolean },
+  payload: { sub: number; email: string; ws?: string | null; mfa?: boolean; sid?: string },
   secret: string,
   expiresInSeconds: number,
 ): string {
@@ -46,6 +48,7 @@ export function signJwt(
     email: payload.email,
     ...(payload.ws ? { ws: payload.ws } : {}),
     ...(payload.mfa ? { mfa: true } : {}),
+    ...(payload.sid ? { sid: payload.sid } : {}),
     iat: now,
     exp: now + expiresInSeconds,
   };

@@ -24,6 +24,14 @@ import { AuditService } from '../audit/audit.service.js';
 import { TokensService, TOKEN_TTL_MS } from '../tokens/tokens.service.js';
 import { generateRecoveryCodes, hashRecoveryCode, verifyTotp } from './totp.js';
 import { MfaService, normalizePolicy, type MfaPolicy } from './mfa.service.js';
+import { deviceLabel } from './device-label.js';
+import {
+  adoptSecurityNotices,
+  listSecurityNotices,
+  recordSecurityNotice,
+} from './security-notices.js';
+import { SessionsService, type DeviceHistory } from './sessions.service.js';
+import { TrustedDevicesService, type TrustedDeviceMatch } from './trusted-devices.js';
 
 /** Where a user should land after a central sign-in (Phase C handoff). */
 export interface HandoffDestination {
@@ -52,6 +60,18 @@ export interface AuthContext {
    */
   workspaceKind?: 'tenant' | 'admin' | null;
   workspaceSubdomain?: string | null;
+  /**
+   * "Remember this device" secrets this browser holds (from the proxy's
+   * `x-device-trust` header, read from an HttpOnly cookie). Only a secret
+   * remembered by the signing-in account counts.
+   */
+  deviceTrust?: string[];
+}
+
+/** Sign-in options from the form. */
+export interface SignInOptions {
+  /** Remember this browser for TRUSTED_DEVICE_DAYS after this sign-in. */
+  remember?: boolean;
 }
 
 /**
@@ -91,20 +111,139 @@ export class AuthService {
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(TokensService) private readonly tokens: TokensService,
     @Optional() @Inject(MfaService) mfa?: MfaService,
+    @Optional() @Inject(SessionsService) sessions?: SessionsService,
+    @Optional() @Inject(TrustedDevicesService) trusted?: TrustedDevicesService,
   ) {
     this.users = new UserRepository(this.db);
     this.orgs = new OrganizationRepository(this.db);
     this.mfa = mfa ?? new MfaService(this.db, this.config, this.audit);
+    this.sessions = sessions ?? new SessionsService(this.db);
+    this.trusted = trusted ?? new TrustedDevicesService(this.db);
   }
 
   private readonly mfa: MfaService;
+  private readonly sessions: SessionsService;
+  private readonly trusted: TrustedDevicesService;
+
+  /**
+   * Records the server-side session and signs its token. `familyId` joins an
+   * existing sign-in (handoff); when that sign-in has ended, fails closed.
+   */
+  private async openSession(
+    user: { id: number; email: string },
+    opts: {
+      ws?: string | null;
+      mfa: boolean;
+      familyId?: number | null;
+      ctx?: AuthContext;
+      newDevice?: boolean;
+    },
+  ): Promise<{ token: string; sessionId: string; familyId: number; expiresIn: number }> {
+    const session = await this.sessions.create({
+      userId: user.id,
+      expiresInSeconds: this.idleSeconds(),
+      maxLifetimeSeconds: this.maxLifetimeSeconds(),
+      familyId: opts.familyId ?? null,
+      workspace: opts.ws ?? null,
+      mfa: opts.mfa,
+      ip: opts.ctx?.ip ?? null,
+      userAgent: opts.ctx?.userAgent ?? null,
+      newDevice: opts.newDevice ?? false,
+    });
+    if (!session) {
+      throw new UnauthorizedException('This sign-in has ended. Please sign in again.');
+    }
+    // The token lives exactly as long as its session (a workspace session of
+    // a sign-in near its maximum lifetime gets a shorter one).
+    const expiresIn = session.expiresAt
+      ? Math.max(
+          1,
+          Math.min(this.idleSeconds(), Math.round((session.expiresAt.getTime() - Date.now()) / 1000)),
+        )
+      : this.idleSeconds();
+    const token = signJwt(
+      {
+        sub: user.id,
+        email: user.email,
+        ws: opts.ws ?? null,
+        ...(opts.mfa ? { mfa: true } : {}),
+        sid: session.sid,
+      },
+      this.config.JWT_SECRET,
+      expiresIn,
+    );
+    return { token, sessionId: session.sid, familyId: session.familyId, expiresIn };
+  }
+
+  /** Sliding sessions: signed out after this long without activity. */
+  private idleSeconds(): number {
+    const v = Number(this.config.SESSION_IDLE_TIMEOUT_SECONDS);
+    return Number.isFinite(v) && v >= 60 ? v : 1800;
+  }
+
+  /** …and never longer than this after the sign-in. */
+  private maxLifetimeSeconds(): number {
+    const v = Number(this.config.SESSION_MAX_LIFETIME_SECONDS);
+    return Number.isFinite(v) && v >= 300 ? v : 7 * 24 * 60 * 60;
+  }
+
+  /**
+   * Sliding renewal (POST /auth/refresh): the dashboard calls this while the
+   * user is active. The session (and its sign-in) now ends idleSeconds from
+   * now, capped at the sign-in + maxLifetimeSeconds; a fresh token for the
+   * same session is returned (same sid, workspace and two-step state). A
+   * session that has ended, or reached the maximum, is refused (401).
+   */
+  public async refreshSession(user: AuthUser): Promise<{
+    token: string;
+    expiresIn: number;
+    expiresAt: string;
+    maxExpiresAt: string;
+  }> {
+    if (!user.sessionId) throw new UnauthorizedException('This sign-in has ended.');
+    const renewed = await this.sessions.renew(
+      user.sessionId,
+      user.id,
+      this.idleSeconds(),
+      this.maxLifetimeSeconds(),
+    );
+    if (!renewed) {
+      throw new UnauthorizedException('This sign-in has ended. Please sign in again.');
+    }
+    const expiresIn = Math.max(
+      1,
+      Math.min(this.idleSeconds(), Math.round((renewed.expiresAt.getTime() - Date.now()) / 1000)),
+    );
+    const token = signJwt(
+      {
+        sub: user.id,
+        email: user.email,
+        ws: user.sessionWorkspace ?? null,
+        ...(user.sessionMfa ? { mfa: true } : {}),
+        sid: user.sessionId,
+      },
+      this.config.JWT_SECRET,
+      expiresIn,
+    );
+    return {
+      token,
+      expiresIn,
+      expiresAt: renewed.expiresAt.toISOString(),
+      maxExpiresAt: renewed.maxExpiresAt.toISOString(),
+    };
+  }
 
   /**
    * Validates credentials. Returns a signed session — or, for a platform admin,
    * a two-step challenge (enroll an authenticator first, or enter its code);
    * the session is only issued by mfaVerify / mfaEnrollConfirm.
    */
-  public async login(email: string, password: string, ctx: AuthContext = {}): Promise<LoginResult> {
+  public async login(
+    email: string,
+    password: string,
+    ctx: AuthContext = {},
+    opts: SignInOptions = {},
+  ): Promise<LoginResult> {
     const normalizedEmail = (email || '').trim().toLowerCase();
     const user = await this.users.findByEmail(normalizedEmail);
     // Always run a verification to reduce user-enumeration timing differences.
@@ -209,8 +348,16 @@ export class AuthService {
           isPlatform: account.isPlatform,
           tenantPolicy: account.tenantPolicy,
           isWorkspaceAdmin: account.isWorkspaceAdmin,
+          optedOut: !!user.mfa_opted_out_at,
         })
       : null;
+    // A remembered device skips the code — only when it was remembered after
+    // passing two-step on this account. An account that still has to set up
+    // its authenticator always does so.
+    const trust = await this.trustOf(user.id, ctx);
+    if (user.mfa_enabled_at && trust?.withMfa) {
+      return this.finishLogin(user, ctx, true, 'remembered device', { trust });
+    }
     if (user.mfa_enabled_at || requiredBy) {
       const challenge = await this.tokens.issue(user.id, 'MFA_CHALLENGE');
       return {
@@ -219,7 +366,7 @@ export class AuthService {
         expiresIn: Math.floor(TOKEN_TTL_MS.MFA_CHALLENGE / 1000),
       };
     }
-    return this.finishLogin(user, ctx, false);
+    return this.finishLogin(user, ctx, false, undefined, { trust, remember: opts.remember });
   }
 
   /** Issues the session for a fully authenticated sign-in and audits it. */
@@ -228,16 +375,29 @@ export class AuthService {
     ctx: AuthContext,
     mfa: boolean,
     how?: string,
+    opts: { trust?: TrustedDeviceMatch | null; remember?: boolean } = {},
   ): Promise<LoginSession> {
     await this.users.touchLastLogin(user.id);
-    const token = signJwt(
-      { sub: user.id, email: user.email, ...(mfa ? { mfa: true } : {}) },
-      this.config.JWT_SECRET,
-      this.config.JWT_EXPIRES_IN_SECONDS,
-    );
     const authUser = await this.loadAuthUser(user.id);
     if (!authUser) throw new UnauthorizedException('Account could not be loaded.');
+    // A remembered device is a known device, whatever its browser says.
+    const device: DeviceHistory = opts.trust ? 'known' : await this.deviceHistoryOf(user.id, ctx);
+    const { token, sessionId, familyId, expiresIn } = await this.openSession(user, {
+      mfa,
+      ctx,
+      newDevice: device === 'new',
+    });
+    if (device === 'new') this.noticeNewDevice(authUser, ctx);
     authUser.sessionMfa = mfa;
+    authUser.sessionId = sessionId;
+    authUser.sessionFamilyId = familyId;
+    // Remember this browser when asked — unless it already is (a device
+    // remembered without two-step is remembered again after passing it).
+    const trust = opts.trust ?? null;
+    const deviceTrust =
+      opts.remember && (!trust || (mfa && !trust.withMfa))
+        ? await this.rememberDevice(authUser, ctx, mfa)
+        : undefined;
     this.audit.record({
       actorType: 'USER',
       actorId: String(user.id),
@@ -252,7 +412,133 @@ export class AuthService {
       userAgent: ctx.userAgent ?? null,
       correlationId: ctx.correlationId ?? null,
     });
-    return { token, expiresIn: this.config.JWT_EXPIRES_IN_SECONDS, user: authUser };
+    return {
+      token,
+      expiresIn,
+      user: authUser,
+      ...(deviceTrust ? { deviceTrust } : {}),
+    };
+  }
+
+  /**
+   * The account's live remembered device among the secrets this browser holds.
+   * A lookup failure counts as "not remembered" (the code is asked), never as
+   * remembered.
+   */
+  private async trustOf(userId: number, ctx: AuthContext): Promise<TrustedDeviceMatch | null> {
+    if (!ctx.deviceTrust?.length) return null;
+    try {
+      return await this.trusted.match(userId, ctx.deviceTrust);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Remembers this browser; returns the secret for the proxy to put in an
+   * HttpOnly cookie. A failure only means it is not remembered — the sign-in
+   * itself already succeeded.
+   */
+  private async rememberDevice(
+    user: AuthUser,
+    ctx: AuthContext,
+    withMfa: boolean,
+  ): Promise<{ token: string; expiresAt: string } | undefined> {
+    try {
+      const trust = await this.trusted.remember({
+        userId: user.id,
+        withMfa,
+        ip: ctx.ip ?? null,
+        userAgent: ctx.userAgent ?? null,
+      });
+      this.recordSessionAudit(
+        user,
+        'DEVICE_REMEMBERED',
+        `User "${user.email}" chose to remember ${deviceLabel(ctx.userAgent)} until ${trust.expiresAt.slice(0, 10)}${
+          withMfa ? ' (two-step code skipped there until then)' : ''
+        }.`,
+        ctx,
+      );
+      return trust;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** "Your sessions": the user's remembered devices; marks this browser's. */
+  public listTrustedDevices(user: AuthUser, ctx: AuthContext = {}) {
+    return this.trusted.list(user.id, ctx.deviceTrust ?? []);
+  }
+
+  /** Forgets one of the user's remembered devices (false → 404). */
+  public async forgetTrustedDevice(
+    user: AuthUser,
+    id: number,
+    ctx: AuthContext = {},
+  ): Promise<boolean> {
+    const ok = await this.trusted.forget(user.id, id);
+    if (ok) {
+      this.recordSessionAudit(
+        user,
+        'DEVICE_FORGOTTEN',
+        `User "${user.email}" forgot a remembered device.`,
+        ctx,
+      );
+    }
+    return ok;
+  }
+
+  /** Forgets all of the user's remembered devices. */
+  public async forgetAllTrustedDevices(user: AuthUser, ctx: AuthContext = {}): Promise<number> {
+    const n = await this.trusted.forgetAll(user.id);
+    if (n) {
+      this.recordSessionAudit(
+        user,
+        'DEVICE_FORGOTTEN',
+        `User "${user.email}" forgot all remembered devices (${n}).`,
+        ctx,
+      );
+    }
+    return n;
+  }
+
+  /**
+   * Whether this sign-in is from a device the account has not used before.
+   * Only decides whether to send a notice, so a lookup failure is treated as
+   * "known" (no notice) and never blocks the sign-in.
+   */
+  private async deviceHistoryOf(userId: number, ctx: AuthContext): Promise<DeviceHistory> {
+    try {
+      return await this.sessions.deviceHistory(userId, ctx.userAgent ?? null);
+    } catch {
+      return 'known';
+    }
+  }
+
+  /** Emails the owner (and audits) a sign-in from a new device. Never blocks. */
+  private noticeNewDevice(user: AuthUser, ctx: AuthContext): void {
+    const device = deviceLabel(ctx.userAgent);
+    const from = ctx.ip ? ` (IP address ${ctx.ip})` : '';
+    this.mfa.notify(
+      { email: user.email, full_name: user.fullName },
+      'New sign-in to your account',
+      `Your account was just signed in from ${device}${from}. If this was you, there is nothing to do. ` +
+        'If it was not you, open "Your sessions" from the account menu, end that sign-in, and change your password.',
+    );
+    this.audit.record({
+      actorType: 'USER',
+      actorId: String(user.id),
+      actorName: user.fullName,
+      actorRole: user.roles[0] ?? null,
+      action: 'NEW_DEVICE_SIGN_IN',
+      module: 'Authentication',
+      description: `User "${user.email}" signed in from a new device (${device}); the owner was notified.`,
+      resourceType: 'auth',
+      status: 'SUCCESS',
+      ipAddress: ctx.ip ?? null,
+      userAgent: ctx.userAgent ?? null,
+      correlationId: ctx.correlationId ?? null,
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -310,6 +596,7 @@ export class AuthService {
     challenge: string,
     code: string,
     ctx: AuthContext = {},
+    opts: SignInOptions = {},
   ): Promise<LoginSession & { recoveryCodes: string[] }> {
     const { c, user } = await this.loadMfaChallenge(challenge);
     if (user.mfa_enabled_at) {
@@ -333,7 +620,7 @@ export class AuthService {
     const recoveryCodes = generateRecoveryCodes();
     await this.db.query(
       `UPDATE users SET mfa_enabled_at = ?, mfa_last_step = ?, mfa_recovery_hashes = ?,
-              mfa_failed_attempts = 0, mfa_locked_until = NULL
+              mfa_failed_attempts = 0, mfa_locked_until = NULL, mfa_opted_out_at = NULL
         WHERE id = ? AND mfa_enabled_at IS NULL`,
       [new Date(), step, JSON.stringify(recoveryCodes.map(hashRecoveryCode)), user.id],
     );
@@ -355,7 +642,9 @@ export class AuthService {
       'Two-step sign-in is on',
       'Two-step sign-in was set up for your account. You will need a code from your authenticator app each time you sign in.',
     );
-    const session = await this.finishLogin(user, ctx, true, 'two-step verification set up');
+    const session = await this.finishLogin(user, ctx, true, 'two-step verification set up', {
+      remember: opts.remember,
+    });
     return { ...session, recoveryCodes };
   }
 
@@ -364,6 +653,7 @@ export class AuthService {
     challenge: string,
     code: string,
     ctx: AuthContext = {},
+    opts: SignInOptions = {},
   ): Promise<LoginSession> {
     const { c, user } = await this.loadMfaChallenge(challenge);
     if (!user.mfa_enabled_at) {
@@ -388,6 +678,9 @@ export class AuthService {
       ctx,
       true,
       ok.method === 'recovery' ? `recovery code; ${ok.recoveryLeft} left` : 'two-step verification',
+      // Signing in on this browser may already be trusted (remembered without
+      // two-step): it is then remembered again, now with two-step.
+      { trust: await this.trustOf(user.id, ctx), remember: opts.remember },
     );
   }
 
@@ -398,22 +691,25 @@ export class AuthService {
   public async reissueSession(
     me: AuthUser,
     opts: { mfa: boolean },
+    ctx: AuthContext = {},
   ): Promise<{ token: string; expiresIn: number; user: AuthUser }> {
-    const token = signJwt(
-      {
-        sub: me.id,
-        email: me.email,
-        ws: me.sessionWorkspace ?? null,
-        ...(opts.mfa ? { mfa: true } : {}),
-      },
-      this.config.JWT_SECRET,
-      this.config.JWT_EXPIRES_IN_SECONDS,
-    );
     const user = await this.loadAuthUser(me.id);
     if (!user) throw new UnauthorizedException('Account could not be loaded.');
+    // Every earlier session was just ended, so this is a new sign-in (root).
+    const { token, sessionId, familyId, expiresIn } = await this.openSession(me, {
+      ws: me.sessionWorkspace ?? null,
+      mfa: opts.mfa,
+      ctx,
+    });
     user.sessionMfa = opts.mfa;
     user.sessionWorkspace = me.sessionWorkspace ?? null;
-    return { token, expiresIn: this.config.JWT_EXPIRES_IN_SECONDS, user };
+    user.sessionId = sessionId;
+    user.sessionFamilyId = familyId;
+    // The change that ended the old sign-in is this browser's own doing.
+    if (me.sessionFamilyId) {
+      await adoptSecurityNotices(this.db, me.id, me.sessionFamilyId, familyId);
+    }
+    return { token, expiresIn, user };
   }
 
   /**
@@ -447,8 +743,15 @@ export class AuthService {
     };
   }
 
-  /** Records a sign-out event (the token itself is discarded client-side). */
-  public logout(user: AuthUser, ctx: AuthContext = {}): void {
+  /**
+   * Signs out this sign-in on the server: the session of this request and every
+   * session opened from the same sign-in (central host + workspaces) are ended,
+   * so their tokens are refused from now on. Other devices stay signed in.
+   */
+  public async logout(user: AuthUser, ctx: AuthContext = {}): Promise<void> {
+    if (user.sessionFamilyId) {
+      await this.sessions.revokeFamily(user.sessionFamilyId, user.id, 'LOGOUT');
+    }
     this.audit.record({
       actorType: 'USER',
       actorId: String(user.id),
@@ -465,14 +768,153 @@ export class AuthService {
     });
   }
 
+  /** Signs out every sign-in of this account, on every device. */
+  public async logoutAll(user: AuthUser, ctx: AuthContext = {}): Promise<number> {
+    const ended = await this.sessions.revokeAllForUser(user.id, 'LOGOUT_ALL');
+    this.audit.record({
+      actorType: 'USER',
+      actorId: String(user.id),
+      actorName: user.fullName,
+      actorRole: user.roles[0] ?? null,
+      action: 'LOGOUT_ALL',
+      module: 'Authentication',
+      description: `User "${user.email}" signed out on all devices (${ended} session${ended === 1 ? '' : 's'} ended).`,
+      resourceType: 'auth',
+      status: 'SUCCESS',
+      ipAddress: ctx.ip ?? null,
+      userAgent: ctx.userAgent ?? null,
+      correlationId: ctx.correlationId ?? null,
+    });
+    return ended;
+  }
+
+  /** The user's live sign-ins for the "Your sessions" page; marks this one. */
+  public async listSignIns(user: AuthUser) {
+    const list = await this.sessions.listSignIns(user.id);
+    return list.map((s) => ({ ...s, current: s.id === user.sessionFamilyId }));
+  }
+
+  /**
+   * Security notices for the notification bell: sign-ins from new devices,
+   * except the one making this request (that is the user themself). A notice
+   * is unread when it is newer than the last time the bell was opened.
+   */
+  public async securityNotices(user: AuthUser) {
+    const [list, events, seenRows] = await Promise.all([
+      this.sessions.listNewDeviceSignIns(user.id),
+      listSecurityNotices(this.db, user.id),
+      this.db.query('SELECT security_notices_seen_at FROM users WHERE id = ? LIMIT 1', [
+        user.id,
+      ]) as Promise<Array<{ security_notices_seen_at: Date | string | null }>>,
+    ]);
+    const seenAt = seenRows[0]?.security_notices_seen_at;
+    const seenMs = seenAt ? new Date(seenAt).getTime() : 0;
+    const isNew = (at: string) => new Date(at).getTime() > seenMs;
+    const signIns = list
+      .filter((n) => n.id !== user.sessionFamilyId)
+      .map((n) => ({
+        ...n,
+        key: `signin-${n.id}`,
+        kind: 'NEW_DEVICE_SIGN_IN' as const,
+        title: 'New sign-in',
+        detail: null,
+        byAdmin: false,
+        unread: isNew(n.at),
+      }));
+    const changes = events.map(({ actorFamilyId, ...e }) => ({
+      ...e,
+      key: `event-${e.id}`,
+      active: null,
+      // A change made from this very sign-in is not news to this browser.
+      unread: isNew(e.at) && !(actorFamilyId != null && actorFamilyId === user.sessionFamilyId),
+    }));
+    const data = [...signIns, ...changes].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20);
+    return { data, unread: data.filter((n) => n.unread).length };
+  }
+
+  /** The bell was opened: everything up to now is read. */
+  public async markSecurityNoticesSeen(user: AuthUser): Promise<void> {
+    await this.db.query('UPDATE users SET security_notices_seen_at = NOW(6) WHERE id = ?', [
+      user.id,
+    ]);
+  }
+
+  /**
+   * Ends one of the user's own sign-ins. Unknown ids and other users' ids both
+   * return false (→ 404) so nothing is revealed about other accounts.
+   */
+  public async endSignIn(user: AuthUser, familyId: number, ctx: AuthContext = {}) {
+    const ended = await this.sessions.revokeFamily(familyId, user.id, 'ENDED_BY_USER');
+    if (ended === 0) return false;
+    this.recordSessionAudit(
+      user,
+      'SESSION_ENDED',
+      `User "${user.email}" ended one of their sign-ins (${ended} session${ended === 1 ? '' : 's'}).`,
+      ctx,
+    );
+    return true;
+  }
+
+  /** Ends every sign-in of the user except this one. */
+  public async logoutOthers(user: AuthUser, ctx: AuthContext = {}): Promise<number> {
+    if (!user.sessionFamilyId) return 0; // never end everything by accident
+    const ended = await this.sessions.revokeAllForUser(
+      user.id,
+      'LOGOUT_OTHERS',
+      user.sessionFamilyId,
+    );
+    this.recordSessionAudit(
+      user,
+      'LOGOUT_OTHERS',
+      `User "${user.email}" signed out of their other sign-ins (${ended} session${ended === 1 ? '' : 's'} ended).`,
+      ctx,
+    );
+    return ended;
+  }
+
+  private recordSessionAudit(
+    user: AuthUser,
+    action: string,
+    description: string,
+    ctx: AuthContext,
+  ): void {
+    this.audit.record({
+      actorType: 'USER',
+      actorId: String(user.id),
+      actorName: user.fullName,
+      actorRole: user.roles[0] ?? null,
+      action,
+      module: 'Authentication',
+      description,
+      resourceType: 'auth',
+      status: 'SUCCESS',
+      ipAddress: ctx.ip ?? null,
+      userAgent: ctx.userAgent ?? null,
+      correlationId: ctx.correlationId ?? null,
+    });
+  }
+
   /** Verifies a bearer token and loads the fresh principal (roles/permissions live). */
   public async authenticate(token: string): Promise<AuthUser | null> {
     const payload = verifyJwt(token, this.config.JWT_SECRET);
     if (!payload) return null;
+    // Every session must be live on the server (migration 043). Tokens without
+    // a session id predate it and are refused: everyone signs in once more.
+    // An unreadable session store also refuses (fails closed).
+    if (typeof payload.sid !== 'string' || !payload.sid) return null;
+    let session: Awaited<ReturnType<SessionsService['validate']>>;
+    try {
+      session = await this.sessions.validate(payload.sid, payload.sub);
+    } catch {
+      return null;
+    }
+    if (!session) return null;
     const user = await this.loadAuthUser(payload.sub);
     if (!user) return null;
     user.sessionWorkspace = typeof payload.ws === 'string' ? payload.ws : null;
     user.sessionMfa = payload.mfa === true;
+    user.sessionId = session.sid;
+    user.sessionFamilyId = session.familyId;
     // Signed out everywhere (two-step reset / turned off): older sessions die.
     // Second precision, so the session issued in the same request survives.
     if (
@@ -482,10 +924,12 @@ export class AuthService {
       return null;
     }
     // A platform admin's session must have passed two-step verification
-    // (fails closed: older password-only sessions are refused → sign in again).
+    // (fails closed: older password-only sessions are refused → sign in again),
+    // unless that admin opted out by turning off their own two-step.
     if (
       user.roles.includes(PLATFORM_ROLE) &&
       !user.sessionMfa &&
+      !user.mfaOptedOut &&
       (await this.mfa.platformRequired())
     ) {
       return null;
@@ -540,6 +984,7 @@ export class AuthService {
       sessionsValidAfter: user.sessions_valid_after
         ? new Date(user.sessions_valid_after).getTime()
         : null,
+      mfaOptedOut: !!user.mfa_opted_out_at,
     };
 
     // Phase 6: only platform admins can impersonate, so the extra lookup is
@@ -632,7 +1077,11 @@ export class AuthService {
     const ticket = await this.tokens.issue(
       user.id,
       'AUTH_HANDOFF',
-      encodeHandoffContext(workspaceContextOf(destination), user.sessionMfa === true),
+      encodeHandoffContext(
+        workspaceContextOf(destination),
+        user.sessionMfa === true,
+        user.sessionFamilyId ?? null,
+      ),
     );
     return { ticket, destination };
   }
@@ -737,14 +1186,18 @@ export class AuthService {
     if (!authUser) throw new UnauthorizedException('Account could not be loaded.');
     // The new session keeps the workspace the ticket was authorized for and
     // whether the issuing session had passed two-step verification.
-    const { ws, mfa } = decodeHandoffContext(consumed.context ?? null);
+    const { ws, mfa, familyId: fromSignIn } = decodeHandoffContext(consumed.context ?? null);
     authUser.sessionWorkspace = ws;
     authUser.sessionMfa = mfa;
-    const token = signJwt(
-      { sub: userId, email: authUser.email, ws, ...(mfa ? { mfa: true } : {}) },
-      this.config.JWT_SECRET,
-      this.config.JWT_EXPIRES_IN_SECONDS,
-    );
+    // The workspace session joins the sign-in that issued the ticket, so signing
+    // out on either host ends both. Refused when that sign-in has already ended.
+    const { token, sessionId, familyId, expiresIn } = await this.openSession(authUser, {
+      ws,
+      mfa,
+      familyId: fromSignIn,
+    });
+    authUser.sessionId = sessionId;
+    authUser.sessionFamilyId = familyId;
     this.audit.record({
       actorType: 'USER',
       actorId: String(userId),
@@ -756,7 +1209,7 @@ export class AuthService {
       resourceType: 'auth',
       status: 'SUCCESS',
     });
-    return { token, expiresIn: this.config.JWT_EXPIRES_IN_SECONDS, user: authUser };
+    return { token, expiresIn, user: authUser };
   }
 
   public async changePassword(
@@ -764,6 +1217,8 @@ export class AuthService {
     currentPassword: string,
     newPassword: string,
     ctx: AuthContext = {},
+    /** The sign-in making the change stays signed in; every other one ends. */
+    keepFamilyId: number | null = null,
   ): Promise<void> {
     const user = await this.users.findById(userId);
     if (!user) throw new UnauthorizedException('Account not found.');
@@ -790,6 +1245,14 @@ export class AuthService {
     }
     const passwordHash = await hashPassword(newPassword);
     await this.users.update(userId, { passwordHash, mustChangePassword: false });
+    await this.sessions.revokeAllForUser(userId, 'PASSWORD_CHANGED', keepFamilyId);
+    await recordSecurityNotice(this.db, {
+      userId,
+      kind: 'PASSWORD_CHANGED',
+      ip: ctx.ip ?? null,
+      userAgent: ctx.userAgent ?? null,
+      actorFamilyId: keepFamilyId,
+    });
     this.audit.record({
       actorType: 'USER',
       actorId: String(userId),
@@ -816,16 +1279,34 @@ export function workspaceContextOf(destination: HandoffDestination): string | nu
   return null;
 }
 
-/** Ticket context = workspace binding, plus `|mfa` when the issuing session passed two-step. */
-export function encodeHandoffContext(ws: string | null, mfa: boolean): string | null {
-  if (!mfa) return ws;
-  return `${ws ?? ''}|mfa`;
+/**
+ * Ticket context = workspace binding, plus `|mfa` when the issuing session
+ * passed two-step, plus `|f<id>` naming the sign-in (session family) it came
+ * from. Fits user_tokens.context (100): 'tenant:' + 63-char subdomain + flags.
+ */
+export function encodeHandoffContext(
+  ws: string | null,
+  mfa: boolean,
+  familyId: number | null = null,
+): string | null {
+  const flags = [mfa ? 'mfa' : '', familyId ? `f${familyId}` : ''].filter(Boolean);
+  if (!flags.length) return ws;
+  return [ws ?? '', ...flags].join('|');
 }
 
-export function decodeHandoffContext(context: string | null): { ws: string | null; mfa: boolean } {
-  if (!context) return { ws: null, mfa: false };
-  const [ws, flag] = context.split('|');
-  return { ws: ws ? ws : null, mfa: flag === 'mfa' };
+export function decodeHandoffContext(context: string | null): {
+  ws: string | null;
+  mfa: boolean;
+  familyId: number | null;
+} {
+  if (!context) return { ws: null, mfa: false, familyId: null };
+  const [ws, ...flags] = context.split('|');
+  const fam = flags.find((f) => /^f\d+$/.test(f));
+  return {
+    ws: ws ? ws : null,
+    mfa: flags.includes('mfa'),
+    familyId: fam ? Number(fam.slice(1)) : null,
+  };
 }
 
 /** Wrong codes allowed per sign-in challenge before it is invalidated. */
@@ -835,6 +1316,12 @@ export interface LoginSession {
   token: string;
   expiresIn: number;
   user: AuthUser;
+  /**
+   * Set when this sign-in remembered the browser: the secret for the
+   * HttpOnly `device_trust` cookie. The dashboard proxy moves it into the
+   * cookie and removes it from the body the browser sees.
+   */
+  deviceTrust?: { token: string; expiresAt: string };
 }
 export interface MfaChallengeResult {
   mfaRequired: 'enroll' | 'verify';

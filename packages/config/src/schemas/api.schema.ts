@@ -48,7 +48,13 @@ export const ApiConfigSchema = z.object({
   API_GLOBAL_PREFIX: z.string().default('api/v1'),
   // Auth / RBAC — JWT signing. REQUIRED in production (fails closed; see env-loader).
   JWT_SECRET: z.string().default(INSECURE_JWT_SECRET_DEFAULT),
-  JWT_EXPIRES_IN_SECONDS: z.coerce.number().int().positive().default(43200), // 12h
+  // Deprecated: no longer used. Sessions now slide (see the two settings below).
+  JWT_EXPIRES_IN_SECONDS: z.coerce.number().int().positive().default(43200),
+  // Sliding sessions: signed out after this long with no activity in the
+  // dashboard (each token lives this long; activity renews it via /auth/refresh)…
+  SESSION_IDLE_TIMEOUT_SECONDS: z.coerce.number().int().min(60).default(1800), // 30 min
+  // …and never longer than this after the sign-in, however active.
+  SESSION_MAX_LIFETIME_SECONDS: z.coerce.number().int().min(300).default(604800), // 7 days
   // Terminal (device) passwords are AES-256-GCM encrypted at rest with a key
   // derived from this. REQUIRED in production (fails closed; see env-loader).
   // Changing it makes stored terminal passwords unreadable until re-entered.
@@ -63,8 +69,8 @@ export const ApiConfigSchema = z.object({
   MFA_ENCRYPTION_KEY: z.string().default(INSECURE_MFA_ENCRYPTION_KEY_DEFAULT),
   // Server-side floor for platform-admin two-step verification. true = always
   // required and the dashboard toggle is locked on. Unset/false = the platform
-  // setting (Platform Settings → Two-step sign-in) decides. Production always
-  // locks it on (an explicit false refuses to start; see env-loader).
+  // setting (Platform Settings → Two-step sign-in) decides — off by default, in
+  // every environment.
   PLATFORM_MFA_REQUIRED: booleanFlag(false),
 });
 
