@@ -419,6 +419,20 @@ export default function LiveStreamPage() {
                       </div>
                     </TableCell>
                     <TableCell className="text-center">
+                      <Badge
+                        variant="outline"
+                        className={
+                          p.punchType === 'IN'
+                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 text-xs font-bold'
+                            : p.punchType === 'OUT'
+                              ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 text-xs font-bold'
+                              : 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30 text-xs font-bold'
+                        }
+                      >
+                        {p.punchType}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-center">
                       <Badge variant="outline" className="text-xs bg-muted/40 font-mono">
                         {p.verificationType}
                       </Badge>
