@@ -70,7 +70,7 @@ runTsx(
   ['src/seeds/rbac.seed.ts'],
   {
     ...testEnv,
-    SEED_SUPERADMIN_EMAIL: 'qa-super@qa.test',
+    SEED__EMAIL: 'qa-super@qa.test',
     SEED_SUPERADMIN_PASSWORD: password,
     SEED_SUPERADMIN_FORCE_CHANGE: 'false',
   },
