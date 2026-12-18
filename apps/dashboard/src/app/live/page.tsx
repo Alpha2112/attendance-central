@@ -363,8 +363,8 @@ export default function LiveStreamPage() {
                             p.vendor === 'HIKVISION'
                               ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30 text-[10px] font-semibold'
                               : p.vendor === 'ZKTECO'
-                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 text-[10px] font-semibold'
-                              : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 text-[10px] font-semibold'
+                                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 text-[10px] font-semibold'
+                                : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 text-[10px] font-semibold'
                           }
                         >
                           {p.vendor}
@@ -382,8 +382,8 @@ export default function LiveStreamPage() {
                           p.punchType === 'IN'
                             ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 text-xs font-bold'
                             : p.punchType === 'OUT'
-                            ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 text-xs font-bold'
-                            : 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30 text-xs font-bold'
+                              ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 text-xs font-bold'
+                              : 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30 text-xs font-bold'
                         }
                       >
                         {p.punchType}
@@ -599,7 +599,9 @@ export default function LiveStreamPage() {
                   <label className="font-semibold text-muted-foreground">Punch Type</label>
                   <select
                     value={simPunchType}
-                    onChange={(e) => setSimPunchType(e.target.value as any)}
+                    onChange={(e) =>
+                      setSimPunchType(e.target.value as 'IN' | 'OUT' | 'BREAK_OUT' | 'BREAK_IN')
+                    }
                     className="w-full h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground"
                   >
                     <option value="IN">IN (Check In)</option>
@@ -613,7 +615,7 @@ export default function LiveStreamPage() {
                   <label className="font-semibold text-muted-foreground">Verification Mode</label>
                   <select
                     value={simVerification}
-                    onChange={(e) => setSimVerification(e.target.value as any)}
+                    onChange={(e) => setSimVerification(e.target.value as 'FACE' | 'FINGERPRINT' | 'CARD' | 'PIN')}
                     className="w-full h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground"
                   >
                     <option value="FACE">FACE (Facial Recognition)</option>
