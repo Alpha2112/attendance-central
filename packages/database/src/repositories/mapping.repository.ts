@@ -60,26 +60,28 @@ export class DeviceEmployeeMappingRepository {
     );
   }
 
-  public async findAll(organizationId?: number): Promise<DeviceEmployeeMappingWithDevice[]> {
+  /**
+   * Mappings with their device columns. Both filters are optional and combine:
+   * `organizationId` narrows to one organization, `tenantId` confines the query
+   * to one tenant in SQL (so a tenant-scoped caller never loads the platform's
+   * whole mapping table just to filter it in memory).
+   */
+  public async findAll(
+    organizationId?: number,
+    tenantId?: number,
+  ): Promise<DeviceEmployeeMappingWithDevice[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
     if (organizationId) {
-      return this.client.query<DeviceEmployeeMappingWithDevice[]>(
-        `SELECT 
-          m.*,
-          d.device_code,
-          d.name AS device_name,
-          d.vendor,
-          d.model,
-          d.host,
-          d.port
-        FROM device_employee_mappings m
-        LEFT JOIN devices d ON d.id = m.device_id
-        WHERE m.organization_id = ?
-        ORDER BY m.updated_at DESC, m.id DESC`,
-        [organizationId],
-      );
+      where.push('m.organization_id = ?');
+      params.push(organizationId);
+    }
+    if (tenantId != null) {
+      where.push('m.tenant_id = ?');
+      params.push(tenantId);
     }
     return this.client.query<DeviceEmployeeMappingWithDevice[]>(
-      `SELECT 
+      `SELECT
         m.*,
         d.device_code,
         d.name AS device_name,
@@ -89,8 +91,20 @@ export class DeviceEmployeeMappingRepository {
         d.port
       FROM device_employee_mappings m
       LEFT JOIN devices d ON d.id = m.device_id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY m.updated_at DESC, m.id DESC`,
+      params,
     );
+  }
+
+  /** Number of employee mappings bound to an organization. */
+  public async countByOrganization(organizationId: number): Promise<number> {
+    const rows = await this.client.query<
+      Array<{ n: number } & import('mysql2/promise').RowDataPacket>
+    >('SELECT COUNT(*) AS n FROM device_employee_mappings WHERE organization_id = ?', [
+      organizationId,
+    ]);
+    return Number(rows[0]?.n ?? 0);
   }
 
   public async createOrUpdate(dto: CreateMappingDto): Promise<number> {
@@ -187,6 +201,14 @@ export class DeviceEmployeeMappingRepository {
     if (fields.deviceId !== undefined) {
       setClauses.push('device_id = ?');
       values.push(fields.deviceId);
+    }
+    if (fields.organizationId !== undefined) {
+      setClauses.push('organization_id = ?');
+      values.push(fields.organizationId);
+    }
+    if (fields.tenantId !== undefined) {
+      setClauses.push('tenant_id = ?');
+      values.push(fields.tenantId ?? null);
     }
     if (fields.metadata !== undefined) {
       setClauses.push('metadata = ?');

@@ -7,6 +7,9 @@ import {
   normalizePunchType,
   normalizeVerificationType,
   buildKafkaDeviceKey,
+  parseTerminalWallTime,
+  wallTimeInZone,
+  isoInZone,
   PunchType,
   VerificationType,
 } from '@attendance/contracts';
@@ -45,6 +48,13 @@ export class NormalizerService {
     const event = parseResult.data;
     const deviceDate = new Date(event.deviceTime);
     const eventDateStr = deviceDate.toISOString().split('T')[0]!; // YYYY-MM-DD for partitioning
+    // Terminal clock reading kept exactly (raw `time` carries the terminal's
+    // offset); without it, the UTC reading of the instant.
+    const rawTime = (event.rawPayload as Record<string, unknown> | undefined)?.['time'];
+    const terminal = parseTerminalWallTime(rawTime) ?? {
+      wall: wallTimeInZone(deviceDate, 'UTC'),
+      iso: isoInZone(deviceDate, 'UTC'),
+    };
 
     // 1. Resolve employee mapping
     const employeeId = await this.resolveEmployeeId(
@@ -85,7 +95,7 @@ export class NormalizerService {
       deviceId: event.deviceId,
       deviceSerialNumber: event.deviceSerialNumber,
       vendor: event.vendor,
-      punchTime: deviceDate.toISOString(),
+      punchTime: terminal.iso,
       punchTimeUtc: deviceDate.toISOString(),
       receivedAt: new Date(event.receivedAt).toISOString(),
       punchType: normalizedPunch,
@@ -120,7 +130,7 @@ export class NormalizerService {
             deviceNumericId,
             event.vendor,
             0, // raw_log_id reference
-            deviceDate,
+            terminal.wall,
             deviceDate,
             new Date(event.receivedAt),
             normalizedPunch,

@@ -19,6 +19,8 @@ export enum EventSource {
   REALTIME = 'REALTIME',
   RECONCILIATION = 'RECONCILIATION',
   IMPORT = 'IMPORT',
+  /** Test punch created from the dashboard (/live "Simulate"), never a real device event. */
+  SIMULATED = 'SIMULATED',
 }
 
 export enum PunchType {

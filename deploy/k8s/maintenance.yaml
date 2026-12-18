@@ -1,0 +1,166 @@
+# Database maintenance workloads (attendance sender).
+#
+# All three reuse the API image (it ships the full `packages/` sources + node_modules,
+# so the `@attendance/database` CLI runs under tsx) and the same config/secret wiring
+# as the API Deployment. `loadDatabaseConfig` fails closed in production, so each job
+# needs NODE_ENV=production (from the ConfigMap) and the real DB_PASSWORD (from the
+# Secret) — it does NOT need JWT/webhook secrets (those keys aren't in the DB schema).
+#
+#   - attendance-migrate        : one-shot Job — run on every deploy/upgrade (forward-only).
+#   - attendance-partition-maint: monthly CronJob — keep RANGE partitions ahead of the calendar (DB-3).
+#   - attendance-outbox-prune   : daily CronJob — delete delivered outbox rows past retention (REL-D).
+#
+# Image tag is pinned to match the API Deployment; bump both together.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: attendance-migrate
+  namespace: attendance-platform
+  labels:
+    app.kubernetes.io/name: attendance-migrate
+    app.kubernetes.io/part-of: attendance-platform
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400 # auto-clean 24h after completion
+  template:
+    metadata:
+      labels:
+        app: attendance-migrate
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: migrate
+          image: ghcr.io/techive/attendance-api:1.0.0
+          imagePullPolicy: IfNotPresent
+          workingDir: /app
+          command: ['pnpm', 'migrate:up'] # forward-only; idempotent via _schema_migrations
+          envFrom:
+            - configMapRef:
+                name: attendance-config
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: attendance-secrets
+                  key: DB_PASSWORD
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: attendance-partition-maint
+  namespace: attendance-platform
+  labels:
+    app.kubernetes.io/name: attendance-partition-maint
+    app.kubernetes.io/part-of: attendance-platform
+spec:
+  # 02:00 UTC on the 1st of every month — well ahead of month-end so new monthly
+  # partitions exist before rows for the new month arrive (DB-3). Additive + idempotent.
+  schedule: '0 2 1 * *'
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 604800 # keep finished pods 7d for inspection
+      template:
+        metadata:
+          labels:
+            app: attendance-partition-maint
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+          containers:
+            - name: partitions
+              image: ghcr.io/techive/attendance-api:1.0.0
+              imagePullPolicy: IfNotPresent
+              workingDir: /app
+              # Ensure the current + next 3 months of partitions exist.
+              command: ['pnpm', 'partitions:ensure', '3']
+              envFrom:
+                - configMapRef:
+                    name: attendance-config
+              env:
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: attendance-secrets
+                      key: DB_PASSWORD
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: attendance-outbox-prune
+  namespace: attendance-platform
+  labels:
+    app.kubernetes.io/name: attendance-outbox-prune
+    app.kubernetes.io/part-of: attendance-platform
+spec:
+  # 03:00 UTC daily. DESTRUCTIVE but safe: deletes ONLY delivered (PUBLISHED) outbox
+  # rows older than the retention window (REL-D) — never PENDING/CLAIMED/FAILED.
+  # Retention window (days) is the command arg below — tune to your audit policy.
+  schedule: '0 3 * * *'
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: attendance-outbox-prune
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+          containers:
+            - name: outbox-prune
+              image: ghcr.io/techive/attendance-api:1.0.0
+              imagePullPolicy: IfNotPresent
+              workingDir: /app
+              # Keep 30 days of delivered outbox rows. Raise/lower per audit needs.
+              command: ['pnpm', 'outbox:prune', '30']
+              envFrom:
+                - configMapRef:
+                    name: attendance-config
+              env:
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: attendance-secrets
+                      key: DB_PASSWORD
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi

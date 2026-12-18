@@ -40,3 +40,46 @@ jobs:
 
       - name: Monorepo Build
         run: pnpm run build
+
+  security:
+    name: Dependency Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Advisory for now (does not block merges) so we can triage existing
+      # advisories first. Flip continue-on-error to false to make it a gate.
+      - name: pnpm audit (high+ severity)
+        run: pnpm audit --audit-level=high --prod
+        continue-on-error: true
+
+  docker-build:
+    name: Docker Build Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Build the app images to catch Dockerfile regressions early. No push,
+      # no deploy — verification only. (Image vulnerability scanning, e.g. Trivy,
+      # is a recommended follow-up; see docs/operations/DEVOPS_REVIEW.md.)
+      - name: Build API image
+        run: docker build -f apps/api/Dockerfile -t attendance-api:ci .
+
+      - name: Build Dashboard image
+        run: docker build -f apps/dashboard/Dockerfile -t attendance-dashboard:ci .

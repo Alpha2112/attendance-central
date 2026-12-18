@@ -54,7 +54,9 @@ export class ZKTecoDeviceAdapter implements AttendanceDeviceAdapter, PushAttenda
     this.admsHandler = new ZKTecoAdmsPushHandler(logger);
     this.defaultPort = options?.defaultPort ?? 4370;
     this.timeoutMs = options?.timeoutMs ?? 5000;
-    this.mockFallback = options?.mockFallback ?? true;
+    // Simulated data is a development aid only: in production a terminal that
+    // cannot be reached must fail, never answer with made-up punches.
+    this.mockFallback = (options?.mockFallback ?? true) && process.env.NODE_ENV !== 'production';
   }
 
   /**

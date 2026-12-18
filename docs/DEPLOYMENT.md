@@ -41,8 +41,14 @@ kubectl create secret generic attendance-secrets \
   --namespace=attendance-platform \
   --from-literal=DB_PASSWORD="your-strong-db-password" \
   --from-literal=REDIS_PASSWORD="your-strong-redis-password" \
-  --from-literal=JWT_SECRET="your-256bit-jwt-secret-key"
+  --from-literal=JWT_SECRET="your-256bit-jwt-secret-key" \
+  --from-literal=DEVICE_CREDENTIALS_KEY="$(openssl rand -base64 48)"
 ```
+
+> `DEVICE_CREDENTIALS_KEY` encrypts terminal passwords at rest. Keep it stable —
+> rotating it makes stored terminal passwords unreadable until re-entered. After
+> first setting it on an existing install, run
+> `pnpm --filter @attendance/api devices:encrypt-credentials` once.
 
 ### Step 2: Apply Deployments, Services, and HPA
 
@@ -71,3 +77,13 @@ kubectl rollout status deployment/attendance-api -n attendance-platform
 ```
 
 Pods handle `SIGTERM` gracefully, draining in-flight biometric syncs and database transactions before shutting down.
+
+### Schema version guard (run migrations BEFORE rolling out)
+
+Migrations never run on startup. Run `pnpm migrate:up` against the target database before (or as a pre-deploy job of) every rollout. Each build knows the newest migration it needs (`LATEST_SCHEMA_MIGRATION` in `packages/database/src/schema-version.ts`; a unit test forces it to match the last file in `src/migrations`). If the database is behind:
+
+- `GET /health/ready` returns **503** with `dependencies.schema.status = "down"` and the missing migration name, so new pods never receive traffic (the Alerts page also lists it);
+- the in-process outbox dispatcher **holds** delivery (nothing claimed; events stay `PENDING`) and re-checks every 30 s, resuming automatically once the migration lands;
+- the integration CLI exits `1` without doing anything.
+
+Liveness (`/health/live`) is unaffected, so pods are not restart-looped while waiting for the migration.

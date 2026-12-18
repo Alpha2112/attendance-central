@@ -22,66 +22,69 @@ export class ZKTecoAdmsPushHandler {
   constructor(private readonly logger?: AppLogger) {}
 
   /**
+   * Parses the ATTLOG rows of POST /iclock/cdata?table=ATTLOG into records whose
+   * `time` is the terminal's WALL clock reading (`YYYY-MM-DD HH:MM:SS`), exactly
+   * as sent. ADMS rows carry no timezone: the caller turns the wall time into an
+   * instant with the device's configured timezone — never the server's zone.
+   * Rows without a PIN or with an impossible time are counted as skipped.
+   */
+  public parseAttLogRecords(bodyText: string): {
+    records: Array<ZKAdmsLogRecord & { line: string }>;
+    skippedCount: number;
+  } {
+    const records: Array<ZKAdmsLogRecord & { line: string }> = [];
+    let skippedCount = 0;
+    for (const raw of String(bodyText ?? '').split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const record = this.parseLine(line);
+      const wall = record ? normalizeAdmsWallTime(record.time) : null;
+      if (!record || !record.pin || !wall) {
+        skippedCount++;
+        continue;
+      }
+      records.push({ ...record, time: wall, line });
+    }
+    return { records, skippedCount };
+  }
+
+  /**
    * Parses raw text body from POST /iclock/cdata?table=ATTLOG.
+   *
+   * `deviceTime` is the wall reading tagged as UTC (`…Z`) — the legacy adapter
+   * contract has no zone; the API's ADMS receiver uses parseAttLogRecords and
+   * the device timezone instead. Never parsed in the server's local timezone.
    */
   public parseAttLogBody(device: DeviceModel, bodyText: string): AdmsPushParseResult {
-    const lines = bodyText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-    const events: RawAttendanceEvent[] = [];
-    let skippedCount = 0;
-
-    for (const line of lines) {
-      try {
-        const record = this.parseLine(line);
-        if (!record || !record.pin || !record.time) {
-          skippedCount++;
-          continue;
-        }
-
-        // Parse time to ISO UTC
-        const dateObj = new Date(record.time);
-        const deviceTime = isNaN(dateObj.getTime())
-          ? new Date().toISOString()
-          : dateObj.toISOString();
-
-        const rawEvent: RawAttendanceEvent = {
-          eventId: randomUUID(),
-          schemaVersion: 1,
-          tenantId: device.tenantId ?? undefined,
-          organizationId: device.organizationId,
-          branchId: device.branchId ?? undefined,
-          deviceId: device.id,
-          deviceSerialNumber: device.serialNumber ?? `DEV-${device.id}`,
-          vendor: DeviceVendor.ZKTECO,
-          adapter: 'zkteco-adms',
-          vendorUserId: record.pin,
-          deviceTime,
-          receivedAt: new Date().toISOString(),
-          vendorPunchType: record.status || '0',
-          vendorVerificationType: record.verify || '1',
-          source: EventSource.PUSH,
-          rawPayload: {
-            line,
-            pin: record.pin,
-            time: record.time,
-            status: record.status,
-            verify: record.verify,
-            workcode: record.workcode,
-          },
-        };
-
-        events.push(rawEvent);
-      } catch (err: unknown) {
-        skippedCount++;
-        this.logger?.warn(
-          { line, error: err instanceof Error ? err.message : String(err) },
-          'Failed to parse ZKTeco ADMS log row',
-        );
-      }
+    const { records, skippedCount } = this.parseAttLogRecords(bodyText);
+    const events: RawAttendanceEvent[] = records.map((record) => ({
+      eventId: randomUUID(),
+      schemaVersion: 1,
+      tenantId: device.tenantId ?? undefined,
+      organizationId: device.organizationId,
+      branchId: device.branchId ?? undefined,
+      deviceId: device.id,
+      deviceSerialNumber: device.serialNumber ?? `DEV-${device.id}`,
+      vendor: DeviceVendor.ZKTECO,
+      adapter: 'zkteco-adms',
+      vendorUserId: record.pin,
+      deviceTime: `${record.time.replace(' ', 'T')}.000Z`,
+      receivedAt: new Date().toISOString(),
+      vendorPunchType: record.status || '0',
+      vendorVerificationType: record.verify || '1',
+      source: EventSource.PUSH,
+      rawPayload: {
+        line: record.line,
+        pin: record.pin,
+        time: record.time,
+        status: record.status,
+        verify: record.verify,
+        workcode: record.workcode,
+      },
+    }));
+    if (skippedCount > 0) {
+      this.logger?.warn({ skippedCount }, 'Skipped unparseable ZKTeco ADMS log rows');
     }
-
     return {
       events,
       validCount: events.length,
@@ -95,8 +98,11 @@ export class ZKTecoAdmsPushHandler {
    */
   private parseLine(line: string): ZKAdmsLogRecord | null {
     // 1. Key-value format (e.g. PIN=457\tCHECKTIME=... or PIN=457 CHECKTIME=...)
-    if (line.includes('=')) {
-      const tokens = line.split(/[\t\s]+/);
+    if (/^\s*[A-Za-z]+=/.test(line)) {
+      // Fields are tab separated; a value may itself contain a space
+      // (CHECKTIME=2026-12-16 08:30:00), so only fall back to spaces when the
+      // row has no tabs, and then re-join a bare "HH:MM:SS" onto its date.
+      const tokens = line.includes('\t') ? line.split('\t') : line.split(/\s+(?=[A-Za-z]+=)/);
       const kv: Record<string, string> = {};
       for (const token of tokens) {
         const eqIdx = token.indexOf('=');
@@ -142,4 +148,18 @@ export class ZKTecoAdmsPushHandler {
 
     return null;
   }
+}
+
+/**
+ * `YYYY-MM-DD HH:MM:SS` (a `T` separator is accepted) when it is a real calendar
+ * time, else null — Date would silently roll 2026-13-45 over.
+ */
+export function normalizeAdmsWallTime(value: string | undefined): string | null {
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})$/.exec(String(value ?? '').trim());
+  if (!m) return null;
+  const probe = new Date(`${m[1]}T${m[2]}Z`);
+  if (Number.isNaN(probe.getTime()) || probe.toISOString().slice(0, 19) !== `${m[1]}T${m[2]}`) {
+    return null;
+  }
+  return `${m[1]} ${m[2]}`;
 }

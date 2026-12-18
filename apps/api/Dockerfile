@@ -28,4 +28,10 @@ COPY --from=builder /app/apps/api/node_modules ./apps/api/node_modules
 
 EXPOSE 4000
 USER node
+
+# Container liveness: hit the health endpoint with the bundled node runtime (no
+# curl/wget dependency). Any <400 response is healthy (tolerates redirects).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "require('http').get('http://127.0.0.1:'+(process.env.PORT||4000)+'/health/live',r=>process.exit(r.statusCode<400?0:1)).on('error',()=>process.exit(1))"
+
 CMD ["node", "apps/api/dist/main.js"]

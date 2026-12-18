@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { loadDatabaseConfig } from '@attendance/config';
+import { resolveTestDatabaseConfig, isTestDatabaseAvailable } from './test-database.js';
 import {
   DatabaseClient,
   DatabaseMigrator,
@@ -16,7 +16,18 @@ import {
   IntegrationRepository,
 } from '../index.js';
 
-describe('Database Repositories Integration Tests', () => {
+// Runs ONLY against the dedicated test database (never the app DB). When it
+// isn't provisioned (e.g. CI without MySQL) the suite is skipped, not pointed
+// at another database. Provision locally with `pnpm db:test:setup`.
+const testDbConfig = resolveTestDatabaseConfig();
+const testDbAvailable = await isTestDatabaseAvailable(testDbConfig);
+if (!testDbAvailable) {
+  console.warn(
+    `[repositories.spec] skipped: test database "${testDbConfig.DB_DATABASE}" is not available — run \`pnpm db:test:setup\`.`,
+  );
+}
+
+describe.skipIf(!testDbAvailable)('Database Repositories Integration Tests', () => {
   let client: DatabaseClient;
   let migrator: DatabaseMigrator;
   let orgRepo: OrganizationRepository;
@@ -35,8 +46,7 @@ describe('Database Repositories Integration Tests', () => {
   let testDeviceId: number;
 
   beforeAll(async () => {
-    const config = loadDatabaseConfig();
-    client = new DatabaseClient({ config });
+    client = new DatabaseClient({ config: testDbConfig });
     migrator = new DatabaseMigrator(client);
 
     await migrator.runMigrations();
@@ -197,24 +207,34 @@ describe('Database Repositories Integration Tests', () => {
   });
 
   it('should create and fetch transactional outbox events', async () => {
+    // This suite runs against the shared dev database, where a live outbox
+    // dispatcher may be polling. The row must never be claimable by it: it is
+    // scheduled a year ahead (claim requires available_at <= NOW) and deleted
+    // afterwards, so no test punch can ever be delivered to a real receiver.
     const eventId = `outbox_evt_${Date.now()}`;
-    const outboxId = await outboxRepo.create({
-      eventId,
-      eventType: 'attendance.normalized.v1',
-      aggregateType: 'attendance',
-      aggregateId: 'EMP-000457',
-      payload: { employeeId: 'EMP-000457', punchType: 'IN' },
-    });
+    const notBefore = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    try {
+      const outboxId = await outboxRepo.create({
+        eventId,
+        eventType: 'attendance.normalized.v1',
+        aggregateType: 'attendance',
+        aggregateId: 'EMP-000457',
+        payload: { employeeId: 'EMP-000457', punchType: 'IN' },
+        availableAt: notBefore,
+      });
 
-    expect(outboxId).toBeGreaterThan(0);
+      expect(outboxId).toBeGreaterThan(0);
 
-    const found = await outboxRepo.findByEventId(eventId);
-    expect(found).toBeDefined();
-    expect(found?.status).toBe('PENDING');
+      const found = await outboxRepo.findByEventId(eventId);
+      expect(found).toBeDefined();
+      expect(found?.status).toBe('PENDING');
 
-    await outboxRepo.markPublished(eventId);
-    const updated = await outboxRepo.findByEventId(eventId);
-    expect(updated?.status).toBe('PUBLISHED');
+      await outboxRepo.markPublished(eventId);
+      const updated = await outboxRepo.findByEventId(eventId);
+      expect(updated?.status).toBe('PUBLISHED');
+    } finally {
+      await client.query('DELETE FROM outbox_events WHERE event_id = ?', [eventId]);
+    }
   });
 
   it('should manage sync jobs and checkpoints', async () => {

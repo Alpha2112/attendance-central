@@ -1,4 +1,5 @@
 import type { Config } from 'tailwindcss';
+import colors from 'tailwindcss/colors';
 import tailwindcssAnimate from 'tailwindcss-animate';
 
 const config: Config = {
@@ -35,6 +36,14 @@ const config: Config = {
           DEFAULT: 'hsl(var(--destructive))',
           foreground: 'hsl(var(--destructive-foreground))',
         },
+        // Semantic "danger / error / critical" accent scale (DESIGN_SYSTEM.md).
+        // Aliases the rose palette so no page hardcodes a raw Tailwind color:
+        // components use `danger-*` (e.g. text-danger-600, bg-danger-500/10) and
+        // the brand danger hue can be re-pointed here in one line. `destructive`
+        // stays the token for SOLID destructive buttons (bg + white foreground,
+        // WCAG-tuned both modes); `danger-*` is for danger TEXT/badges/banners/
+        // dots where the rose-600 / dark:rose-400 contrast pattern is required.
+        danger: colors.rose,
         muted: {
           DEFAULT: 'hsl(var(--muted))',
           foreground: 'hsl(var(--muted-foreground))',

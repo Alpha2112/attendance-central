@@ -84,6 +84,14 @@ export class DeviceRepository {
     return this.client.query<DeviceEntity[]>('SELECT * FROM devices ORDER BY id DESC');
   }
 
+  /** Every device owned by one tenant (tenant-scoped counterpart of findAll). */
+  public async listByTenant(tenantId: number): Promise<DeviceEntity[]> {
+    return this.client.query<DeviceEntity[]>(
+      'SELECT * FROM devices WHERE tenant_id = ? ORDER BY id DESC',
+      [tenantId],
+    );
+  }
+
   public async listByOrg(organizationId: number): Promise<DeviceEntity[]> {
     return this.client.query<DeviceEntity[]>(
       'SELECT * FROM devices WHERE organization_id = ? ORDER BY id ASC',
@@ -134,6 +142,10 @@ export class DeviceRepository {
     if (fields.serialNumber !== undefined) {
       setClauses.push('serial_number = ?');
       values.push(fields.serialNumber);
+    }
+    if (fields.timezone !== undefined) {
+      setClauses.push('timezone = ?');
+      values.push(fields.timezone);
     }
     if (fields.firmwareVersion !== undefined) {
       setClauses.push('firmware_version = ?');

@@ -19,6 +19,11 @@
     "clean": "turbo run clean && rm -rf node_modules",
     "migrate:up": "pnpm --filter @attendance/database migrate:up",
     "migrate:status": "pnpm --filter @attendance/database migrate:status",
+    "partitions:ensure": "pnpm --filter @attendance/database partitions:ensure",
+    "partitions:drop": "pnpm --filter @attendance/database partitions:drop",
+    "outbox:prune": "pnpm --filter @attendance/database outbox:prune",
+    "db:help": "node scripts/db-help.mjs",
+    "db:test:setup": "node scripts/setup-test-db.mjs",
     "seed": "pnpm --filter @attendance/database seed",
     "sim:single": "pnpm --filter @attendance/simulator sim single",
     "sim:duplicates": "pnpm --filter @attendance/simulator sim duplicates",
@@ -39,9 +44,11 @@
     "integration:test-webhook": "pnpm --filter @attendance/integration exec tsx src/cli.ts test-webhook",
     "integration:replay": "pnpm --filter @attendance/integration exec tsx src/cli.ts replay",
     "test:chaos": "pnpm --filter @attendance/qa-engine test:chaos",
-    "docker:up": "docker compose up -d",
-    "docker:down": "docker compose down",
-    "docker:logs": "docker compose logs -f"
+    "docker:up": "docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d",
+    "docker:up:all": "docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile suprema up -d",
+    "docker:up:core": "docker compose up -d",
+    "docker:down": "docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile suprema down",
+    "docker:logs": "docker compose -f docker-compose.yml -f docker-compose.monitoring.yml logs -f"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",

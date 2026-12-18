@@ -10,17 +10,40 @@ import { NestPinoLoggerAdapter } from '@attendance/logging';
 import { RequestLoggingInterceptor } from './common/interceptors/logging.interceptor.js';
 import { GlobalHttpExceptionFilter } from './common/filters/http-exception.filter.js';
 import { type AppConfig } from '@attendance/config';
+import { registerHikvisionPushParsers } from './common/hikvision-push-body.js';
+import { registerZktecoAdmsParsers } from './common/zkteco-adms-body.js';
+import { verifyAndStripProxyContext } from './common/proxy-context.js';
 
 async function bootstrap(): Promise<void> {
   const fastifyAdapter = new FastifyAdapter({
     logger: false, // Internal logger disabled in favor of our Pino logger
+    // Raise the default 1 MB body limit so bulk employee-mapping imports
+    // (thousands of JSON rows) are not rejected as "Request body is too large".
+    bodyLimit: 25 * 1024 * 1024, // 25 MB
   });
 
   const app = await NestFactory.create<NestFastifyApplication>(AppModule, fastifyAdapter, {
     bufferLogs: true,
   });
 
+  // Real Hikvision terminals push multipart/form-data (JSON part + pictures) or
+  // XML; without these parsers Fastify rejects their pushes with 415.
+  registerHikvisionPushParsers(app.getHttpAdapter().getInstance() as never);
+  // ZKTeco ADMS terminals upload plain text under their own content types.
+  registerZktecoAdmsParsers(app.getHttpAdapter().getInstance() as never);
+
   const config = app.get<AppConfig>(CONFIG_TOKEN);
+
+  // Trust boundary: only the dashboard proxy may tell us the workspace and the
+  // browser's IP, and only with a valid signature. Runs before routing, guards
+  // and logging, so nothing downstream ever sees an unverified claim.
+  (app.getHttpAdapter().getInstance() as unknown as {
+    addHook: (name: 'onRequest', fn: (req: { headers: Record<string, string | string[] | undefined> }, _reply: unknown, done: () => void) => void) => void;
+  }).addHook('onRequest', (req, _reply, done) => {
+    verifyAndStripProxyContext(req.headers, config.PROXY_SHARED_SECRET);
+    done();
+  });
+
   const loggerAdapter = app.get(NestPinoLoggerAdapter);
   app.useLogger(loggerAdapter);
 

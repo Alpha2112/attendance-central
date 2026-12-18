@@ -139,6 +139,23 @@ describe('ZKTeco Connector & Adapter Suite', () => {
       expect(result.validCount).toBe(1);
       expect(result.skippedCount).toBe(1);
     });
+
+    it('keeps the terminal wall time exactly (never the server timezone), incl. space-separated key-values', () => {
+      const { records, skippedCount } = handler.parseAttLogRecords(
+        [
+          'PIN=7 CHECKTIME=2026-12-16 09:00:00 CHECKTYPE=1 VERIFYCODE=15',
+          '8\t2026-12-16T10:15:30\t0\t1',
+          '9\t2026-13-45 09:00:00\t0\t1',
+        ].join('\n'),
+      );
+      expect(records.map((r) => [r.pin, r.time, r.status])).toEqual([
+        ['7', '2026-12-16 09:00:00', '1'],
+        ['8', '2026-12-16 10:15:30', '0'],
+      ]);
+      expect(skippedCount).toBe(1); // impossible date
+      const legacy = handler.parseAttLogBody(sampleDevice, '7\t2026-12-16 09:00:00\t0\t1');
+      expect(legacy.events[0]?.deviceTime).toBe('2026-12-16T09:00:00.000Z');
+    });
   });
 
   describe('4. ZKTecoDeviceAdapter End-to-End Contract', () => {

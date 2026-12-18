@@ -10,12 +10,15 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint \"src/**/*.ts\"",
     "test": "vitest run",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "devices:encrypt-credentials": "tsx src/scripts/encrypt-device-credentials.ts",
+    "qa:access-matrix": "tsx qa/access-matrix/run.mts"
   },
   "dependencies": {
     "@attendance/config": "workspace:*",
     "@attendance/contracts": "workspace:*",
     "@attendance/database": "workspace:*",
+    "@attendance/integration": "workspace:*",
     "@attendance/logging": "workspace:*",
     "@attendance/observability": "workspace:*",
     "@attendance/kafka": "workspace:*",
@@ -23,6 +26,7 @@
     "@attendance/adapter-hikvision": "workspace:*",
     "@attendance/adapter-zkteco": "workspace:*",
     "@attendance/adapter-suprema": "workspace:*",
+    "@attendance/adapter-anviz": "workspace:*",
     "@fastify/cors": "^10.0.2",
     "@fastify/helmet": "^13.0.1",
     "@fastify/static": "^10.1.2",
@@ -32,7 +36,8 @@
     "@nestjs/swagger": "^11.0.4",
     "fastify": "^5.2.1",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1"
+    "rxjs": "^7.8.1",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",

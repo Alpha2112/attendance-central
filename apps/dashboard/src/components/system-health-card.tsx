@@ -114,7 +114,7 @@ export function SystemHealthCard() {
             className="h-8 gap-1.5 text-xs text-muted-foreground hover:text-foreground"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Sync</span>
+            <span>Refresh</span>
           </Button>
         </div>
       </CardHeader>
@@ -156,7 +156,7 @@ export function SystemHealthCard() {
             <div className="bg-muted/30 border border-border/60 rounded-xl p-4 transition-all hover:bg-muted/40">
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center gap-2">
-                  <Server className="w-4 h-4 text-rose-400" />
+                  <Server className="w-4 h-4 text-danger-400" />
                   <span className="font-semibold text-xs text-foreground">Redis 7.2</span>
                 </div>
                 {renderBadge(data?.dependencies?.redis?.status)}
