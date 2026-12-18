@@ -14,6 +14,7 @@ import type { AppConfig } from '@attendance/config';
 import { CONFIG_TOKEN } from '../config/config.module.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MailerService } from '../mailer/mailer.service.js';
+import { recordSecurityNotice, type SecurityNoticeKind } from './security-notices.js';
 import { decryptSecret, encryptSecret, isEncryptedSecret } from '../devices/device-credentials.js';
 import { activeTenantScope, ownsTenantRow } from './tenant-scope.js';
 import { PLATFORM_ROLE, type AuthUser } from './auth.types.js';
@@ -25,6 +26,7 @@ import {
   otpauthUri,
   verifyTotp,
 } from './totp.js';
+import { revokeUserSessions } from './sessions.service.js';
 
 /** Who in a workspace must use two-step sign-in. */
 export type MfaPolicy = 'OFF' | 'ADMINS' | 'ALL';
@@ -65,6 +67,11 @@ export interface MfaAccountFacts {
   isPlatform: boolean;
   tenantPolicy: MfaPolicy;
   isWorkspaceAdmin: boolean;
+  /**
+   * A platform administrator who turned off their own two-step sign-in: exempt
+   * from the platform requirement (migration 048). Never affects a workspace policy.
+   */
+  optedOut?: boolean;
 }
 
 export interface AuditCtx {
@@ -144,9 +151,9 @@ export class MfaService {
   // Policy
   // --------------------------------------------------------------------------
 
-  /** Is the platform-admin requirement fixed on by the server (production / env)? */
+  /** Is the platform-admin requirement fixed on by the server (PLATFORM_MFA_REQUIRED=true)? */
   public platformLockedByServer(): boolean {
-    return this.config.NODE_ENV === 'production' || this.config.PLATFORM_MFA_REQUIRED === true;
+    return this.config.PLATFORM_MFA_REQUIRED === true;
   }
 
   /** Effective platform-admin requirement (server floor, else the platform setting). */
@@ -154,7 +161,9 @@ export class MfaService {
     if (this.platformLockedByServer()) return true;
     const now = Date.now();
     if (this.platformCache && now - this.platformCache.at < 15_000) return this.platformCache.value;
-    let value = true; // fail closed: unreadable / missing setting = required
+    // Off by default (migration 049): a missing setting = not required. An
+    // unreadable setting still fails closed (required).
+    let value = false;
     try {
       const rows = (await this.db.query(
         'SELECT value FROM platform_settings WHERE setting_key = ? LIMIT 1',
@@ -172,7 +181,9 @@ export class MfaService {
   }
 
   public async requirementFor(f: MfaAccountFacts): Promise<MfaRequirement> {
-    if (f.isPlatform) return (await this.platformRequired()) ? 'platform' : null;
+    if (f.isPlatform) {
+      return !f.optedOut && (await this.platformRequired()) ? 'platform' : null;
+    }
     if (f.tenantPolicy === 'ALL') return 'workspace';
     if (f.tenantPolicy === 'ADMINS' && f.isWorkspaceAdmin) return 'workspace';
     return null;
@@ -262,6 +273,9 @@ export class MfaService {
         `Two-step sign-in locked for ${MFA_LOCK_MINUTES} minutes after ${n} wrong codes.`,
         'FAILED',
       );
+      await this.event(user, 'MFA_LOCKED', ctx, {
+        detail: `Locked for ${MFA_LOCK_MINUTES} minutes after ${n} wrong codes.`,
+      });
       this.notify(
         user,
         'Two-step sign-in temporarily locked',
@@ -322,6 +336,9 @@ export class MfaService {
       `Recovery code used — ${left.length} left.`,
       'SUCCESS',
     );
+    await this.event(user, 'MFA_RECOVERY_CODE_USED', ctx, {
+      detail: `${left.length} recovery code${left.length === 1 ? '' : 's'} left.`,
+    });
     this.notify(
       user,
       'A recovery code was used',
@@ -365,6 +382,8 @@ export class MfaService {
       new Date(),
       userId,
     ]);
+    // Mark the session records too (the cutoff above is what refuses them).
+    await revokeUserSessions(this.db, userId, 'MFA_CHANGED');
     await this.db.query(
       `UPDATE user_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL
           AND type IN ('MFA_CHALLENGE', 'AUTH_HANDOFF')`,
@@ -390,7 +409,7 @@ export class MfaService {
   public async status(me: AuthUser) {
     const u = await this.row(me.id);
     const facts = await this.factsFor(u.id, u.organization_id);
-    const requiredBy = await this.requirementFor(facts);
+    const requiredBy = await this.requirementFor({ ...facts, optedOut: !!u.mfa_opted_out_at });
     const enabled = !!u.mfa_enabled_at;
     const left = parseRecoveryHashes(u.mfa_recovery_hashes).length;
     const lockedUntil =
@@ -401,7 +420,11 @@ export class MfaService {
       enabled,
       enabledAt: u.mfa_enabled_at ? new Date(u.mfa_enabled_at).toISOString() : null,
       requiredBy,
-      canDisable: enabled && requiredBy == null,
+      // A platform administrator may always turn off their own (opting out of
+      // the platform requirement); a workspace policy still can't be overridden.
+      canDisable: enabled && requiredBy !== 'workspace',
+      isPlatform: facts.isPlatform,
+      optedOut: !!u.mfa_opted_out_at,
       recoveryCodesLeft: enabled ? left : 0,
       recoveryCodesLow: enabled && left <= MFA_LOW_RECOVERY_CODES,
       lockedUntil,
@@ -453,7 +476,7 @@ export class MfaService {
       `UPDATE users SET mfa_secret_enc = mfa_pending_secret_enc, mfa_pending_secret_enc = NULL,
               mfa_enabled_at = COALESCE(mfa_enabled_at, ?), mfa_last_step = ?,
               mfa_recovery_hashes = COALESCE(?, mfa_recovery_hashes),
-              mfa_failed_attempts = 0, mfa_locked_until = NULL
+              mfa_failed_attempts = 0, mfa_locked_until = NULL, mfa_opted_out_at = NULL
         WHERE id = ? AND mfa_pending_secret_enc = ?`,
       [
         new Date(),
@@ -471,6 +494,9 @@ export class MfaService {
       firstTime ? 'Two-step sign-in turned on.' : 'Authenticator app replaced.',
       'SUCCESS',
     );
+    await this.event(u, firstTime ? 'MFA_ENABLED' : 'MFA_AUTHENTICATOR_REPLACED', ctx, {
+      actorFamilyId: me.sessionFamilyId,
+    });
     this.notify(
       u,
       firstTime ? 'Two-step sign-in is on' : 'Your authenticator app was replaced',
@@ -498,6 +524,9 @@ export class MfaService {
       'New recovery codes generated.',
       'SUCCESS',
     );
+    await this.event(u, 'MFA_RECOVERY_CODES_REGENERATED', ctx, {
+      actorFamilyId: me.sessionFamilyId,
+    });
     this.notify(
       u,
       'New recovery codes were generated',
@@ -512,21 +541,34 @@ export class MfaService {
     if (!u.mfa_enabled_at) throw new BadRequestException('Two-step sign-in is not on.');
     const facts = await this.factsFor(u.id, u.organization_id);
     const requiredBy = await this.requirementFor(facts);
-    if (requiredBy) {
+    if (requiredBy === 'workspace') {
       throw new ForbiddenException(
-        requiredBy === 'platform'
-          ? 'Two-step sign-in is required for platform administrators.'
-          : 'Your workspace requires two-step sign-in, so it cannot be turned off.',
+        'Your workspace requires two-step sign-in, so it cannot be turned off.',
       );
     }
+    // A platform administrator turning it off opts their own account out of the
+    // platform requirement (other administrators are unaffected).
+    const optOut = facts.isPlatform && requiredBy === 'platform';
     if (!(await verifyPassword(password || '', u.password_hash))) {
       await this.recordFailure(u, ctx, 'turn off (wrong password)');
       throw new BadRequestException('Your password is not correct.');
     }
     await this.checkOrFail(u, code, ctx, 'turn off');
     await this.clear(u.id);
+    if (optOut) {
+      await this.db.query('UPDATE users SET mfa_opted_out_at = NOW(6) WHERE id = ?', [u.id]);
+    }
     await this.revokeSessions(u.id);
-    this.record(u, ctx, 'MFA_DISABLED', 'Two-step sign-in turned off.', 'SUCCESS');
+    this.record(
+      u,
+      ctx,
+      'MFA_DISABLED',
+      optOut
+        ? 'Two-step sign-in turned off — platform administrator opted out of the platform requirement.'
+        : 'Two-step sign-in turned off.',
+      'SUCCESS',
+    );
+    await this.event(u, 'MFA_DISABLED', ctx, { actorFamilyId: me.sessionFamilyId });
     this.notify(
       u,
       'Two-step sign-in was turned off',
@@ -538,7 +580,7 @@ export class MfaService {
     await this.db.query(
       `UPDATE users SET mfa_secret_enc = NULL, mfa_pending_secret_enc = NULL, mfa_enabled_at = NULL,
               mfa_last_step = NULL, mfa_recovery_hashes = NULL, mfa_failed_attempts = 0,
-              mfa_locked_until = NULL
+              mfa_locked_until = NULL, mfa_opted_out_at = NULL
         WHERE id = ?`,
       [userId],
     );
@@ -600,6 +642,7 @@ export class MfaService {
       userAgent: ctx.userAgent ?? null,
       correlationId: ctx.correlationId ?? null,
     });
+    await this.event(u, 'MFA_RESET', ctx, { byAdmin: true });
     this.notify(
       u,
       'Your two-step sign-in was reset',
@@ -719,12 +762,18 @@ export class MfaService {
   public async getPlatformSecurity(actor: AuthUser) {
     if (actor.scope !== 'PLATFORM') throw new ForbiddenException('Platform administrators only.');
     const admins = (await this.db.query(
-      `SELECT u.id, u.email, u.full_name, u.mfa_enabled_at FROM users u
+      `SELECT u.id, u.email, u.full_name, u.mfa_enabled_at, u.mfa_opted_out_at FROM users u
         WHERE EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
                        WHERE ur.user_id = u.id AND r.code = ?)
         ORDER BY u.full_name ASC`,
       [PLATFORM_ROLE],
-    )) as Array<{ id: number; email: string; full_name: string; mfa_enabled_at: Date | null }>;
+    )) as Array<{
+      id: number;
+      email: string;
+      full_name: string;
+      mfa_enabled_at: Date | null;
+      mfa_opted_out_at?: Date | null;
+    }>;
     return {
       required: await this.platformRequired(),
       lockedByServer: this.platformLockedByServer(),
@@ -734,6 +783,7 @@ export class MfaService {
         email: a.email,
         fullName: a.full_name,
         mfaEnabled: !!a.mfa_enabled_at,
+        optedOut: !!a.mfa_opted_out_at,
       })),
     };
   }
@@ -797,6 +847,24 @@ export class MfaService {
       ipAddress: ctx.ip ?? null,
       userAgent: ctx.userAgent ?? null,
       correlationId: ctx.correlationId ?? null,
+    });
+  }
+
+  /** Records the event for the owner's notification bell. Never throws. */
+  private event(
+    u: { id: number },
+    kind: SecurityNoticeKind,
+    ctx: AuditCtx,
+    opts: { detail?: string; byAdmin?: boolean; actorFamilyId?: number | null } = {},
+  ): Promise<void> {
+    return recordSecurityNotice(this.db, {
+      userId: u.id,
+      kind,
+      detail: opts.detail ?? null,
+      ip: ctx.ip ?? null,
+      userAgent: ctx.userAgent ?? null,
+      byAdmin: opts.byAdmin,
+      actorFamilyId: opts.actorFamilyId ?? null,
     });
   }
 

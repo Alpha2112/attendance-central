@@ -6,6 +6,9 @@ export class LoginDto {
 
   @ApiProperty({ example: 'ChangeMe#123' })
   password!: string;
+
+  @ApiProperty({ required: false, description: 'Remember this device for 30 days' })
+  remember?: boolean;
 }
 
 export class ChangePasswordDto {

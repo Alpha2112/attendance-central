@@ -9,6 +9,8 @@ export const LoginSchema = z
   .object({
     email: z.string().trim().min(1, 'email is required').email('must be a valid email'),
     password: z.string().min(1, 'password is required'),
+    // "Remember this device": skip the two-step code here for 30 days.
+    remember: z.boolean().optional(),
   })
   .strict();
 export type LoginInput = z.infer<typeof LoginSchema>;
@@ -51,6 +53,7 @@ export const MfaCodeSchema = z
     challenge: z.string().min(1, 'challenge is required').max(200),
     // A 6-digit authenticator code or a recovery code like "7KQ4-M2XD-9PRA".
     code: z.string().min(1, 'code is required').max(32),
+    remember: z.boolean().optional(),
   })
   .strict();
 export type MfaCodeInput = z.infer<typeof MfaCodeSchema>;

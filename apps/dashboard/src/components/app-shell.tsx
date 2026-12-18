@@ -111,11 +111,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     if (!loading && !user && !isPublicRoute) {
       router.replace('/login');
     }
-    // A signed-in user has no reason to sit on the login page.
-    if (!loading && user && isLoginRoute) {
+    // A signed-in user has no reason to sit on a workspace's login page. The
+    // central sign-in hosts (apex / www / auth) are different: their "/" is the
+    // public homepage, and any session left there may belong to a workspace the
+    // user has since signed out of, so the sign-in form must stay usable.
+    const centralHost = host.kind === 'landing' || host.kind === 'auth';
+    if (!loading && user && isLoginRoute && !centralHost) {
       router.replace('/');
     }
-  }, [host.ready, loading, user, isPublicRoute, isLoginRoute, router]);
+  }, [host.ready, host.kind, loading, user, isPublicRoute, isLoginRoute, router]);
 
   const required = requiredPermissionFor(pathname);
   const allowed = !required || can(required);

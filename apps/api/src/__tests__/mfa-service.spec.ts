@@ -24,6 +24,8 @@ let settings: Record<string, unknown>;
 let audit: { record: ReturnType<typeof vi.fn> };
 let mailer: { send: ReturnType<typeof vi.fn> };
 let tokensRevokedFor: number[];
+/** Rows written to security_notices (the bell), as [userId, kind, detail, ip, ua, byAdmin, family]. */
+let notices: any[][];
 
 const ORG_TENANT: Record<number, number> = { 21: 11, 22: 12, 1: 3 };
 
@@ -31,6 +33,12 @@ function db() {
   return {
     query: vi.fn(async (sql: string, p: any[] = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();
+      if (q.startsWith('UPDATE auth_sessions')) return { affectedRows: 0 };
+      if (q.startsWith('UPDATE trusted_devices')) return { affectedRows: 0 };
+      if (q.startsWith('INSERT INTO security_notices')) {
+        notices.push(p);
+        return { affectedRows: 1 };
+      }
       if (q.startsWith('SELECT u.*, o.tenant_id FROM users u')) {
         const u = users[p[0]];
         return u ? [{ ...u, tenant_id: ORG_TENANT[u.organization_id] ?? null }] : [];
@@ -65,6 +73,7 @@ function db() {
           mfa_recovery_hashes: p[2] ?? u.mfa_recovery_hashes,
           mfa_failed_attempts: 0,
           mfa_locked_until: null,
+          mfa_opted_out_at: null,
         });
         return { affectedRows: 1 };
       }
@@ -98,6 +107,10 @@ function db() {
         Object.assign(users[p[0]]!, { mfa_failed_attempts: 0, mfa_locked_until: null });
         return { affectedRows: 1 };
       }
+      if (q.startsWith('UPDATE users SET mfa_opted_out_at = NOW(6)')) {
+        users[p[0]]!.mfa_opted_out_at = new Date();
+        return { affectedRows: 1 };
+      }
       if (q.startsWith('UPDATE users SET sessions_valid_after')) {
         users[p[1]]!.sessions_valid_after = p[0];
         return { affectedRows: 1 };
@@ -115,6 +128,7 @@ function db() {
           mfa_recovery_hashes: null,
           mfa_failed_attempts: 0,
           mfa_locked_until: null,
+          mfa_opted_out_at: null,
         });
         return { affectedRows: 1 };
       }
@@ -140,7 +154,7 @@ function db() {
             is_admin: (perms[u.id] ?? []).some((x) => MfaService.isWorkspaceAdmin([x])) ? 1 : 0,
           }));
       }
-      if (q.startsWith('SELECT u.id, u.email, u.full_name, u.mfa_enabled_at FROM users u')) {
+      if (q.startsWith('SELECT u.id, u.email, u.full_name, u.mfa_enabled_at, u.mfa_opted_out_at FROM users u')) {
         return Object.values(users).filter((u) => (roles[u.id] ?? []).includes('SUPER_ADMIN'));
       }
       throw new Error(`unexpected SQL: ${q.slice(0, 80)}`);
@@ -201,6 +215,7 @@ beforeEach(() => {
   audit = { record: vi.fn() };
   mailer = { send: vi.fn(async () => ({ delivered: true })) };
   tokensRevokedFor = [];
+  notices = [];
   settings = {};
   tenants = {
     11: { id: 11, name: 'Acme', subdomain: 'acme', mfa_policy: 'OFF' },
@@ -223,12 +238,15 @@ beforeEach(() => {
 });
 
 describe('policy', () => {
-  it('platform admins: the setting decides in development; server floor / production lock it on', async () => {
-    expect(await svc().platformRequired()).toBe(true); // no setting → fail closed (on)
-    settings.mfa_platform_admins_required = false;
-    expect(await svc().platformRequired()).toBe(false);
-    expect(await svc({ PLATFORM_MFA_REQUIRED: true }).platformRequired()).toBe(true);
+  it('platform admins: off by default everywhere; the setting decides; PLATFORM_MFA_REQUIRED locks it on', async () => {
+    expect(await svc().platformRequired()).toBe(false); // no setting → off (default)
+    expect(await svc({ NODE_ENV: 'production' }).platformRequired()).toBe(false);
+    settings.mfa_platform_admins_required = true;
+    expect(await svc().platformRequired()).toBe(true);
     expect(await svc({ NODE_ENV: 'production' }).platformRequired()).toBe(true);
+    settings.mfa_platform_admins_required = false;
+    expect(await svc({ PLATFORM_MFA_REQUIRED: true }).platformRequired()).toBe(true);
+    expect(svc({ NODE_ENV: 'production' }).platformLockedByServer()).toBe(false);
   });
 
   it('an unreadable setting fails closed (required)', async () => {
@@ -307,12 +325,61 @@ describe('self-service', () => {
     expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({ action: 'MFA_DISABLED' }));
   });
 
-  it('platform admins can never turn it off while it is required', async () => {
+  it('a platform admin can turn off their own while it is required: that account opts out', async () => {
+    settings.mfa_platform_admins_required = true;
     const s = svc();
     const { secret } = await turnOn(s, 1);
-    await expect(s.disable(me(1), 'right-password', totpAt(secret, now()), {})).rejects.toThrow(
-      /platform administrators/,
+    expect(await s.status(me(1))).toMatchObject({ requiredBy: 'platform', canDisable: true });
+    await s.disable(me(1), 'right-password', totpAt(secret, now()), {});
+    expect(users[1]!.mfa_enabled_at).toBeNull();
+    expect(users[1]!.mfa_opted_out_at).toBeInstanceOf(Date);
+    expect(await s.status(me(1))).toMatchObject({
+      enabled: false,
+      requiredBy: null,
+      isPlatform: true,
+      optedOut: true,
+    });
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'MFA_DISABLED',
+        description: expect.stringContaining('opted out'),
+      }),
     );
+    expect(mailer.send).toHaveBeenCalledWith(
+      expect.objectContaining({ subject: expect.stringMatching(/turned off/i) }),
+    );
+    // The opt-out is only theirs: the requirement still holds for other platform admins.
+    expect(
+      await s.requirementFor({ isPlatform: true, tenantPolicy: 'OFF', isWorkspaceAdmin: false }),
+    ).toBe('platform');
+  });
+
+  it('turning it on again, or an admin reset, ends the opt-out', async () => {
+    settings.mfa_platform_admins_required = true;
+    const s = svc();
+    const first = await turnOn(s, 1);
+    await s.disable(me(1), 'right-password', totpAt(first.secret, now()), {});
+    await turnOn(s, 1);
+    expect(users[1]!.mfa_opted_out_at).toBeNull();
+    expect(await s.status(me(1))).toMatchObject({ requiredBy: 'platform', optedOut: false });
+    users[1]!.mfa_opted_out_at = new Date();
+    roles[5] = ['SUPER_ADMIN'];
+    perms[5] = ['users.edit'];
+    users[5] = user(5, 1);
+    await s.resetForUser(me(5), 1, 'lost phone', {});
+    expect(users[1]!.mfa_opted_out_at).toBeNull();
+  });
+
+  it('the opt-out never overrides a workspace policy', async () => {
+    tenants[11]!.mfa_policy = 'ALL';
+    expect(
+      await svc().requirementFor({
+        isPlatform: false,
+        tenantPolicy: 'ALL',
+        isWorkspaceAdmin: false,
+        optedOut: true,
+      }),
+    ).toBe('workspace');
   });
 
   it(`locks two-step checks after ${MFA_LOCK_THRESHOLD} wrong codes in a row — even the right code is refused`, async () => {
@@ -353,6 +420,50 @@ describe('self-service', () => {
       recoveryCodesLeft: 2,
       recoveryCodesLow: true,
     });
+  });
+});
+
+describe('notification bell events', () => {
+  const kinds = () => notices.map((n) => n[1]);
+
+  it('turning on, replacing, new codes and turning off each leave an event for the owner', async () => {
+    const s = svc();
+    const ctx = { ip: '203.0.113.9', userAgent: 'UA' };
+    const meFam = () => me(3, { sessionFamilyId: 44 });
+    const { secret } = await s.startAuthenticator(meFam(), undefined, ctx);
+    await s.confirmAuthenticator(meFam(), totpAt(secret, now() - 1), ctx);
+    await s.regenerateRecoveryCodes(meFam(), totpAt(secret, now()), ctx);
+    await s.disable(meFam(), 'right-password', totpAt(secret, now() + 1), ctx);
+    expect(kinds()).toEqual(['MFA_ENABLED', 'MFA_RECOVERY_CODES_REGENERATED', 'MFA_DISABLED']);
+    for (const n of notices) {
+      expect(n[0]).toBe(3); // the owner
+      expect(n[3]).toBe('203.0.113.9');
+      expect(n[6]).toBe(44); // made from this sign-in
+    }
+  });
+
+  it('an admin reset is marked as by an administrator, without the admin’s IP or browser', async () => {
+    const s = svc();
+    await turnOn(s, 3);
+    notices = [];
+    await s.resetForUser(me(2), 3, 'lost phone, verified by call', {
+      ip: '198.51.100.2',
+      userAgent: 'admin-browser',
+    });
+    expect(notices).toHaveLength(1);
+    const [userId, kind, , ip, ua, byAdmin] = notices[0]!;
+    expect([userId, kind, ip, ua, byAdmin]).toEqual([3, 'MFA_RESET', null, null, 1]);
+  });
+
+  it('wrong-code lockout leaves an event', async () => {
+    const s = svc();
+    const { secret } = await turnOn(s, 3);
+    notices = [];
+    for (let i = 0; i < MFA_LOCK_THRESHOLD; i++) {
+      await s.checkOrFail(users[3] as any, '000000', {}, 'test').catch(() => undefined);
+    }
+    expect(kinds()).toContain('MFA_LOCKED');
+    void secret;
   });
 });
 
@@ -419,9 +530,17 @@ describe('administration', () => {
     await expect(svc().getPlatformSecurity(me(2))).rejects.toThrow(ForbiddenException);
     const off = await svc().setPlatformRequired(me(1), false, {});
     expect(off.required).toBe(false);
+    users[1]!.mfa_opted_out_at = new Date();
+    expect((await svc().getPlatformSecurity(me(1))).admins).toEqual([
+      expect.objectContaining({ id: 1, optedOut: true }),
+    ]);
     await expect(
-      svc({ NODE_ENV: 'production' }).setPlatformRequired(me(1), false, {}),
+      svc({ PLATFORM_MFA_REQUIRED: true }).setPlatformRequired(me(1), false, {}),
     ).rejects.toThrow(/server configuration/);
+    // Production alone no longer locks it: the setting decides there too.
+    expect((await svc({ NODE_ENV: 'production' }).setPlatformRequired(me(1), false, {})).required).toBe(
+      false,
+    );
     await expect(svc().setPlatformRequired(me(1, { sessionMfa: false }), true, {})).rejects.toThrow(
       ForbiddenException,
     );

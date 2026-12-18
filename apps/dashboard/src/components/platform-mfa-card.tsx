@@ -11,12 +11,19 @@ interface PlatformMfa {
   required: boolean;
   lockedByServer: boolean;
   actorVerified: boolean;
-  admins: Array<{ id: number; email: string; fullName: string; mfaEnabled: boolean }>;
+  admins: Array<{
+    id: number;
+    email: string;
+    fullName: string;
+    mfaEnabled: boolean;
+    /** Turned off their own two-step: exempt from this requirement. */
+    optedOut?: boolean;
+  }>;
 }
 
 /**
- * Platform Settings → Two-step sign-in for platform administrators. On by
- * default; locked on when the server enforces it (always in production).
+ * Platform Settings → Two-step sign-in for platform administrators. Off by
+ * default; locked on when the server sets PLATFORM_MFA_REQUIRED=true.
  */
 export function PlatformMfaCard() {
   const [data, setData] = useState<PlatformMfa | null>(null);
@@ -81,8 +88,8 @@ export function PlatformMfaCard() {
           <>
             {data.lockedByServer ? (
               <p className="flex items-center gap-2 text-muted-foreground">
-                <Lock className="h-4 w-4" /> Fixed on by the server configuration (always on in
-                production).
+                <Lock className="h-4 w-4" /> Fixed on by the server configuration
+                (PLATFORM_MFA_REQUIRED=true).
               </p>
             ) : !data.actorVerified ? (
               <p className="text-amber-600">
@@ -119,8 +126,15 @@ export function PlatformMfaCard() {
                       <span className="text-foreground">{a.fullName}</span>{' '}
                       <span className="text-muted-foreground">{a.email}</span>
                     </span>
-                    <Badge variant={a.mfaEnabled ? 'success' : 'warning'}>
-                      {a.mfaEnabled ? 'On' : 'Not set up'}
+                    <Badge
+                      variant={a.mfaEnabled ? 'success' : 'warning'}
+                      title={
+                        a.optedOut
+                          ? 'Turned off their own two-step sign-in; signs in with a password only'
+                          : undefined
+                      }
+                    >
+                      {a.mfaEnabled ? 'On' : a.optedOut ? 'Turned off (opted out)' : 'Not set up'}
                     </Badge>
                   </li>
                 ))}

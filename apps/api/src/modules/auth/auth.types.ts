@@ -31,9 +31,18 @@ export interface AuthUser {
   sessionWorkspace?: string | null;
   // Whether this session passed two-step verification (JWT `mfa` claim).
   sessionMfa?: boolean;
+  // Server-side session of this request (auth_sessions): its `sid`, and the
+  // root id of the sign-in it belongs to (sign-out ends that whole sign-in).
+  sessionId?: string | null;
+  sessionFamilyId?: number | null;
   // Sessions issued before this (ms) are refused — set when the account is
   // signed out everywhere (two-step reset / turned off).
   sessionsValidAfter?: number | null;
+  /**
+   * A platform administrator who turned off their own two-step sign-in: exempt
+   * from the platform requirement (migration 048).
+   */
+  mfaOptedOut?: boolean;
   // --- Support impersonation (Phase 6) ---
   // Present only while a platform admin is in a read-only "view as tenant"
   // session. When set, scope/tenantId/organizationId above are overridden to the

@@ -24,6 +24,10 @@ interface Status {
   enabledAt: string | null;
   requiredBy: 'platform' | 'workspace' | null;
   canDisable: boolean;
+  /** A platform administrator's account. */
+  isPlatform?: boolean;
+  /** This platform administrator turned off their own two-step (opted out). */
+  optedOut?: boolean;
   recoveryCodesLeft: number;
   recoveryCodesLow: boolean;
   lockedUntil: string | null;
@@ -164,10 +168,12 @@ export default function AccountSecurityPage() {
 
   const requiredText =
     status.requiredBy === 'platform'
-      ? 'Required for platform administrators.'
+      ? 'Required for platform administrators — you can still turn it off for your own account.'
       : status.requiredBy === 'workspace'
         ? 'Required by your workspace’s security policy.'
-        : 'Optional for your account — recommended.';
+        : status.isPlatform && status.optedOut
+          ? 'You turned it off for your account, so the platform requirement does not apply to you. Turning it on again ends that.'
+          : 'Optional for your account — recommended.';
 
   return (
     <div className="space-y-6 max-w-2xl">
@@ -315,6 +321,17 @@ export default function AccountSecurityPage() {
                 void verifyCurrent(flow.purpose);
               }}
             >
+              {flow.purpose === 'disable' && status.isPlatform && status.requiredBy === 'platform' && (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    You are a platform administrator. Turning this off exempts your account from the
+                    platform requirement: you will sign in with your password only. Other
+                    administrators are not affected, and you can’t change two-step settings for
+                    others until you turn it on again.
+                  </span>
+                </div>
+              )}
               {flow.purpose === 'disable' && (
                 <Input
                   type="password"

@@ -97,12 +97,9 @@ export function assertProductionConfig(
       issues.push(`${name} (must be at least 32 characters)`);
     }
   }
-  // Explicitly switching platform two-step verification off is refused in
-  // production (unset is fine: production always enforces it).
-  const mfaRaw = String(source.PLATFORM_MFA_REQUIRED ?? '').trim();
-  if ('PLATFORM_MFA_REQUIRED' in cfg && /^(0|false|no|off)$/i.test(mfaRaw)) {
-    issues.push('PLATFORM_MFA_REQUIRED=false (platform admins must use two-step verification)');
-  }
+  // Platform two-step verification is not forced in production any more: the
+  // Platform → Settings switch decides (off by default); PLATFORM_MFA_REQUIRED=true
+  // locks it on.
   if ('DB_PASSWORD' in cfg && cfg.DB_PASSWORD === INSECURE_DB_PASSWORD_DEFAULT) {
     issues.push('DB_PASSWORD (insecure default)');
   }

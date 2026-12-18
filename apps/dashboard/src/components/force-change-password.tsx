@@ -26,7 +26,8 @@ export function ForceChangePassword() {
         body: JSON.stringify({ currentPassword, newPassword }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data?.error?.message || data?.message || 'Could not change password.');
+      if (!res.ok)
+        throw new Error(data?.error?.message || data?.message || 'Could not change password.');
       await refresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not change password.');
@@ -43,7 +44,9 @@ export function ForceChangePassword() {
         </div>
         <div>
           <h1 className="text-base font-semibold text-foreground">Set a new password</h1>
-          <p className="text-xs text-muted-foreground">You must change your password to continue.</p>
+          <p className="text-xs text-muted-foreground">
+            You must change your password to continue.
+          </p>
         </div>
       </div>
       <form onSubmit={submit} className="space-y-3">
@@ -82,7 +85,7 @@ export function ForceChangePassword() {
         </button>
         <button
           type="button"
-          onClick={logout}
+          onClick={() => void logout()}
           className="w-full h-9 rounded-lg text-xs text-muted-foreground hover:text-foreground"
         >
           Sign out

@@ -3,8 +3,18 @@
 import Link from 'next/link';
 
 import React from 'react';
-import { Bell, ArrowUpRight, Sun, Moon, Laptop, LogOut, KeyRound, Menu } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Sun,
+  Moon,
+  Laptop,
+  LogOut,
+  KeyRound,
+  Menu,
+  MonitorSmartphone,
+} from 'lucide-react';
 import { CommandPalette } from './command-palette';
+import { NotificationsBell } from './notifications-bell';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Avatar, AvatarFallback } from './ui/avatar';
@@ -29,7 +39,7 @@ function userInitials(name: string): string {
 
 export function Header({ onMenuClick }: { onMenuClick?: () => void } = {}) {
   const { setTheme, resolvedTheme } = useTheme();
-  const { user, logout } = useAuth();
+  const { user, logout, logoutAll } = useAuth();
 
   return (
     <header className="h-14 border-b border-border bg-card/80 backdrop-blur-md px-4 md:px-6 flex items-center justify-between sticky top-0 z-20 transition-colors">
@@ -95,14 +105,7 @@ export function Header({ onMenuClick }: { onMenuClick?: () => void } = {}) {
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Notifications"
-          className="h-8 w-8 text-muted-foreground hover:text-foreground"
-        >
-          <Bell className="w-4 h-4" />
-        </Button>
+        {user && <NotificationsBell />}
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -138,7 +141,24 @@ export function Header({ onMenuClick }: { onMenuClick?: () => void } = {}) {
                 <span>Two-step sign-in</span>
               </Link>
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={logout} className="cursor-pointer gap-2 text-red-500">
+            <DropdownMenuItem asChild className="cursor-pointer gap-2">
+              <Link href="/account/sessions">
+                <Laptop className="w-3.5 h-3.5" />
+                <span>Your sessions</span>
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => void logoutAll()}
+              className="cursor-pointer gap-2"
+              title="Ends every session of your account, on all browsers and devices"
+            >
+              <MonitorSmartphone className="w-3.5 h-3.5" />
+              <span>Sign out on all devices</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => void logout()}
+              className="cursor-pointer gap-2 text-red-500"
+            >
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign out</span>
             </DropdownMenuItem>

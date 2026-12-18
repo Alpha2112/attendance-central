@@ -23,6 +23,8 @@ import {
 import { buildOverrideAuditEntry } from '../entitlements/override-audit.js';
 import { AuditService } from '../audit/audit.service.js';
 import { tenantAdminRoleMatch } from '../roles/tenant-admin-role.js';
+import { revokeUserSessions } from '../auth/sessions.service.js';
+import { recordSecurityNotice } from '../auth/security-notices.js';
 
 /**
  * Whose plan governs a user write, and whether the caller is a platform admin
@@ -254,6 +256,9 @@ export class UsersService {
     const password = this.requirePassword(newPassword);
     const passwordHash = await hashPassword(password);
     await this.users.update(id, { passwordHash, mustChangePassword: true });
+    // An administrator reset ends every session of that member.
+    await revokeUserSessions(this.db, id, 'ADMIN_PASSWORD_RESET');
+    await recordSecurityNotice(this.db, { userId: id, kind: 'ADMIN_PASSWORD_RESET', byAdmin: true });
     return { success: true };
   }
 

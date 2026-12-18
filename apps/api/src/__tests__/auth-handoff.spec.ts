@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { FakeSessions } from './helpers/fake-sessions.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { UnauthorizedException, ForbiddenException, NotFoundException } from '@nestjs/common';
 
@@ -28,7 +29,7 @@ const config = { JWT_SECRET: 'test-secret', JWT_EXPIRES_IN_SECONDS: 3600 } as an
 const audit = { record: vi.fn() } as any;
 const tokens = { issue: h.issue, consume: h.consume, consumeWithContext: h.consume } as any;
 
-const svc = () => new AuthService(db, config, audit, tokens);
+const svc = () => new AuthService(db, config, audit, tokens, undefined, new FakeSessions() as any);
 
 const base = {
   id: 7,
@@ -198,7 +199,11 @@ describe('AuthService handoff — workspace-bound session', () => {
     expect((await s.authenticate(token))?.sessionWorkspace).toBe('tenant:globex');
 
     const { signJwt } = await import('../modules/auth/jwt.util.js');
-    const plain = signJwt({ sub: 7, email: 'u@x.io' }, 'test-secret', 60);
+    const plain = signJwt(
+      { sub: 7, email: 'u@x.io', sid: (s as any).sessions.seed(7) },
+      'test-secret',
+      60,
+    );
     expect(claims(plain).ws).toBeUndefined();
     expect((await s.authenticate(plain))?.sessionWorkspace).toBeNull();
   });

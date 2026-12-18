@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { FakeSessions } from './helpers/fake-sessions.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { UnauthorizedException, BadRequestException } from '@nestjs/common';
 
@@ -36,6 +37,48 @@ let user: any;
 let acct: { roles: string[]; perms: string[]; tenantPolicy: string };
 let tokenRows: any[];
 let audit: { record: ReturnType<typeof vi.fn> };
+let trusted: FakeTrusted;
+
+/** In-memory TrustedDevicesService ("Remember this device"), same rules. */
+class FakeTrusted {
+  public rows: Array<{
+    id: number;
+    userId: number;
+    token: string;
+    withMfa: boolean;
+    expiresAt: number;
+    revoked: boolean;
+  }> = [];
+  private n = 0;
+  public async remember(input: { userId: number; withMfa: boolean }) {
+    const token = `${'t'.repeat(40)}${String(++this.n).padStart(3, '0')}`;
+    const expiresAt = Date.now() + 30 * 86_400_000;
+    this.rows.push({ id: this.n, ...input, token, expiresAt, revoked: false });
+    return { token, expiresAt: new Date(expiresAt).toISOString() };
+  }
+  public async match(userId: number, tokens: string[]) {
+    const r = this.rows
+      .filter(
+        (x) =>
+          x.userId === userId &&
+          tokens.includes(x.token) &&
+          !x.revoked &&
+          x.expiresAt > Date.now(),
+      )
+      .sort((a, b) => Number(b.withMfa) - Number(a.withMfa) || b.id - a.id)[0];
+    return r ? { id: r.id, withMfa: r.withMfa } : null;
+  }
+  public async forgetAll(userId: number) {
+    let n = 0;
+    for (const r of this.rows) {
+      if (r.userId === userId && !r.revoked) {
+        r.revoked = true;
+        n++;
+      }
+    }
+    return n;
+  }
+}
 
 /** Minimal SQL fake for the statements AuthService runs against users. */
 function fakeDb() {
@@ -128,7 +171,15 @@ function fakeTokens() {
 }
 
 function svc() {
-  const s = new AuthService(fakeDb(), config, audit as any, fakeTokens());
+  const s = new AuthService(
+    fakeDb(),
+    config,
+    audit as any,
+    fakeTokens(),
+    undefined,
+    new FakeSessions() as any,
+    trusted as any,
+  );
   (s as any).users = {
     findByEmail: vi.fn(async (e: string) => (e === user.email ? user : null)),
     findById: vi.fn(async (id: number) => (id === user.id ? user : null)),
@@ -167,6 +218,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   acct = { roles: ['SUPER_ADMIN'], perms: ['workspaces.switch'], tenantPolicy: 'OFF' };
   audit = { record: vi.fn() };
+  trusted = new FakeTrusted();
   tokenRows = [];
   user = {
     id: 7,
@@ -277,9 +329,17 @@ describe('two-step verification — sign-in', () => {
 describe('two-step verification — sessions', () => {
   it('refuses a platform session that did not pass two-step verification', async () => {
     const s = svc();
-    const passwordOnly = signJwt({ sub: 7, email: user.email }, 'test-secret', 60);
+    const passwordOnly = signJwt(
+      { sub: 7, email: user.email, sid: (s as any).sessions.seed(7) },
+      'test-secret',
+      60,
+    );
     expect(await s.authenticate(passwordOnly)).toBeNull();
-    const withMfa = signJwt({ sub: 7, email: user.email, mfa: true }, 'test-secret', 60);
+    const withMfa = signJwt(
+      { sub: 7, email: user.email, mfa: true, sid: (s as any).sessions.seed(7) },
+      'test-secret',
+      60,
+    );
     expect((await s.authenticate(withMfa))?.sessionMfa).toBe(true);
   });
 
@@ -301,6 +361,38 @@ describe('two-step verification — sessions', () => {
     const out = await s.exchangeHandoff(ticket);
     expect(claims(out.token).mfa).toBeUndefined();
     expect(await s.authenticate(out.token)).toBeNull();
+  });
+});
+
+describe('two-step verification — platform admin opt-out', () => {
+  it('an opted-out platform admin signs in with the password only, and that session works', async () => {
+    user.mfa_opted_out_at = new Date();
+    const s = svc();
+    (s.loadAuthUser as any).mockImplementation(async () => ({
+      id: 7,
+      email: user.email,
+      fullName: 'Super',
+      roles: ['SUPER_ADMIN'],
+      permissions: [],
+      scope: 'PLATFORM',
+      tenantId: 1,
+      mfaOptedOut: true,
+    }));
+    const r: any = await s.login(user.email, 'right-password');
+    expect(r.mfaRequired).toBeUndefined();
+    expect(claims(r.token).mfa).toBeUndefined();
+    expect(await s.authenticate(r.token)).not.toBeNull();
+  });
+
+  it('other platform admins are still asked and still refused without two-step', async () => {
+    const s = svc();
+    expect(await s.login(user.email, 'right-password')).toMatchObject({ mfaRequired: 'enroll' });
+    const passwordOnly = signJwt(
+      { sub: 7, email: user.email, sid: (s as any).sessions.seed(7) },
+      'test-secret',
+      60,
+    );
+    expect(await s.authenticate(passwordOnly)).toBeNull();
   });
 });
 
@@ -356,7 +448,11 @@ describe('two-step verification — account protection', () => {
 
   it('sessions issued before "sign out everywhere" are refused; the one issued after works', async () => {
     const s = svc();
-    const old = signJwt({ sub: 7, email: user.email, mfa: true }, 'test-secret', 60);
+    const old = signJwt(
+      { sub: 7, email: user.email, mfa: true, sid: (s as any).sessions.seed(7) },
+      'test-secret',
+      60,
+    );
     const cutoff = Date.now() + 2000;
     (s.loadAuthUser as any).mockImplementation(async () => ({
       id: 7,
@@ -368,7 +464,148 @@ describe('two-step verification — account protection', () => {
     }));
     expect(await s.authenticate(old)).toBeNull();
     await new Promise((r) => setTimeout(r, 2100));
-    const fresh = signJwt({ sub: 7, email: user.email, mfa: true }, 'test-secret', 60);
+    const fresh = signJwt(
+      { sub: 7, email: user.email, mfa: true, sid: (s as any).sessions.seed(7) },
+      'test-secret',
+      60,
+    );
     expect(await s.authenticate(fresh)).not.toBeNull();
+  });
+});
+
+describe('remember this device', () => {
+  /** Enrolls with "remember" ticked; returns the device secret. */
+  async function enrollRemembered(s: any): Promise<string> {
+    const r: any = await s.login(user.email, 'right-password', {}, { remember: true });
+    const secret = await secretOf(s, r.challenge);
+    const done = await s.mfaEnrollConfirm(
+      r.challenge,
+      totpAt(secret, totpStep(Date.now()) - 1),
+      {},
+      { remember: true },
+    );
+    expect(done.deviceTrust?.token).toBeTruthy();
+    expect(trusted.rows[0]).toMatchObject({ userId: 7, withMfa: true });
+    return done.deviceTrust.token as string;
+  }
+
+  it('a device remembered after two-step skips the code; the session counts as two-step', async () => {
+    const s = svc();
+    const device = await enrollRemembered(s);
+    audit.record.mockClear();
+    const r: any = await s.login(user.email, 'right-password', { deviceTrust: [device] });
+    expect(r.mfaRequired).toBeUndefined();
+    expect(claims(r.token).mfa).toBe(true);
+    expect(r.deviceTrust).toBeUndefined(); // already remembered: no new secret
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'LOGIN',
+        description: expect.stringContaining('remembered device'),
+      }),
+    );
+    // A remembered device is never flagged as new.
+    expect(audit.record).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'NEW_DEVICE_SIGN_IN' }),
+    );
+  });
+
+  it('the password is still required', async () => {
+    const s = svc();
+    const device = await enrollRemembered(s);
+    await expect(s.login(user.email, 'wrong', { deviceTrust: [device] })).rejects.toThrow(
+      UnauthorizedException,
+    );
+  });
+
+  it('an unknown, forgotten or expired secret still asks for the code', async () => {
+    const s = svc();
+    const device = await enrollRemembered(s);
+    expect(
+      await s.login(user.email, 'right-password', { deviceTrust: ['x'.repeat(43)] }),
+    ).toMatchObject({ mfaRequired: 'verify' });
+    trusted.rows[0]!.expiresAt = Date.now() - 1;
+    expect(
+      await s.login(user.email, 'right-password', { deviceTrust: [device] }),
+    ).toMatchObject({ mfaRequired: 'verify' });
+    trusted.rows[0]!.expiresAt = Date.now() + 60_000;
+    await trusted.forgetAll(7);
+    expect(
+      await s.login(user.email, 'right-password', { deviceTrust: [device] }),
+    ).toMatchObject({ mfaRequired: 'verify' });
+  });
+
+  it("another account's secret in the same browser does not count", async () => {
+    const s = svc();
+    await enroll(s);
+    const other = await trusted.remember({ userId: 99, withMfa: true });
+    expect(
+      await s.login(user.email, 'right-password', { deviceTrust: [other.token] }),
+    ).toMatchObject({ mfaRequired: 'verify' });
+  });
+
+  it('a device remembered without two-step never skips the code', async () => {
+    const s = svc();
+    await enroll(s);
+    const weak = await trusted.remember({ userId: 7, withMfa: false });
+    expect(
+      await s.login(user.email, 'right-password', { deviceTrust: [weak.token] }),
+    ).toMatchObject({ mfaRequired: 'verify' });
+  });
+
+  it('an account that must set up two-step still does, even on a remembered device', async () => {
+    const weak = await trusted.remember({ userId: 7, withMfa: true });
+    expect(
+      await svc().login(user.email, 'right-password', { deviceTrust: [weak.token] }),
+    ).toMatchObject({ mfaRequired: 'enroll' });
+  });
+
+  it('remembering on the code step; nothing is remembered unless asked', async () => {
+    const s = svc();
+    const { secret } = await enroll(s);
+    const plain: any = await s.login(user.email, 'right-password');
+    const noRemember = await s.mfaVerify(plain.challenge, totpAt(secret, totpStep(Date.now())));
+    expect(noRemember.deviceTrust).toBeUndefined();
+    expect(trusted.rows).toHaveLength(0);
+
+    const r: any = await s.login(user.email, 'right-password');
+    const done = await s.mfaVerify(
+      r.challenge,
+      totpAt(secret, totpStep(Date.now()) + 1),
+      {},
+      { remember: true },
+    );
+    expect(done.deviceTrust?.token).toBeTruthy();
+    expect(trusted.rows).toEqual([expect.objectContaining({ userId: 7, withMfa: true })]);
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'DEVICE_REMEMBERED' }),
+    );
+  });
+
+  it('without two-step: remembering only stops the new-device flag', async () => {
+    acct = { roles: ['TENANT_ADMIN'], perms: ['devices.view'], tenantPolicy: 'OFF' };
+    const s = svc();
+    const first: any = await s.login(user.email, 'right-password', {}, { remember: true });
+    expect(first.deviceTrust?.token).toBeTruthy();
+    expect(trusted.rows[0]).toMatchObject({ withMfa: false });
+    const again: any = await s.login(user.email, 'right-password', {
+      deviceTrust: [first.deviceTrust.token],
+      userAgent: 'Totally Different Browser',
+    });
+    expect(again.token).toBeTruthy();
+    expect(claims(again.token).mfa).toBeUndefined();
+    expect(audit.record).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'NEW_DEVICE_SIGN_IN' }),
+    );
+  });
+
+  it('a lookup failure never skips the code', async () => {
+    const s = svc();
+    const device = await enrollRemembered(s);
+    trusted.match = async () => {
+      throw new Error('db down');
+    };
+    expect(
+      await s.login(user.email, 'right-password', { deviceTrust: [device] }),
+    ).toMatchObject({ mfaRequired: 'verify' });
   });
 });

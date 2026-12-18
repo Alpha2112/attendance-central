@@ -85,5 +85,7 @@ export function rootDomainOf(host: string | undefined | null, rootDomain?: strin
   ) {
     return h.split('.').slice(1).join('.');
   }
+  // `www.<root>` is the landing page too; workspaces live under <root>, not under www.
+  if (info.kind === 'landing' && h.startsWith('www.')) return h.slice(4);
   return h;
 }

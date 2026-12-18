@@ -122,22 +122,32 @@ export async function runMatrix({ base, password, ids: IDS, db, proxySecret, api
     return totpAt(state.secret, step);
   }
 
+  // Two-step state of every other account login() enrolls (e.g. members once a
+  // workspace policy requires it), kept apart from the super admin's.
+  const otherMfa = new Map();
+  const mfaOf = (email) => {
+    if (email === 'qa-super@qa.test') return mfa;
+    if (!otherMfa.has(email)) otherMfa.set(email, { secret: null, recoveryCodes: [], lastStep: 0 });
+    return otherMfa.get(email);
+  };
+
   async function login(email) {
+    const st = mfaOf(email);
     let r = await call(null, 'POST', '/auth/login', { email, password: PASS });
     if (r.json?.mfaRequired === 'enroll') {
       const start = await call(null, 'POST', '/auth/mfa/enroll/start', {
         challenge: r.json.challenge,
       });
-      mfa.secret = start.json?.secret;
+      st.secret = start.json?.secret;
       r = await call(null, 'POST', '/auth/mfa/enroll/confirm', {
         challenge: r.json.challenge,
-        code: await freshCode(),
+        code: await freshCode(st),
       });
-      mfa.recoveryCodes = r.json?.recoveryCodes ?? [];
+      st.recoveryCodes = r.json?.recoveryCodes ?? [];
     } else if (r.json?.mfaRequired === 'verify') {
       r = await call(null, 'POST', '/auth/mfa/verify', {
         challenge: r.json.challenge,
-        code: await freshCode(),
+        code: await freshCode(st),
       });
     }
     const tok = r.json?.accessToken ?? r.json?.token ?? r.json?.access_token;
@@ -1244,6 +1254,9 @@ export async function runMatrix({ base, password, ids: IDS, db, proxySecret, api
   }
 
   sec('9d · two-step sign-in management (self-service, workspace policy, admin reset)');
+  // Tenant A admin's live session after it turns on two-step (its first one is
+  // signed out everywhere then); later sections reuse it.
+  let tAlive = tA;
   {
     const IP = { __clientIp: '198.51.100.4' };
     const WS_A = { ...IP, 'x-workspace-kind': 'tenant', 'x-workspace-subdomain': 'qa-alpha' };
@@ -1315,6 +1328,7 @@ export async function runMatrix({ base, password, ids: IDS, db, proxySecret, api
       WS_A,
     );
     const tA2 = on.json?.token;
+    tAlive = tA2;
     await check(
       'A’s old session is signed out everywhere',
       tA,
@@ -1555,12 +1569,18 @@ export async function runMatrix({ base, password, ids: IDS, db, proxySecret, api
       r.status === 200 && r.json?.open === true ? true : `got ${r.status} ${r.text.slice(0, 80)}`,
   );
 
+  const linksInLog = () => [...apiLog().matchAll(/verify-email\?token=([A-Za-z0-9_\-%.]+)/g)];
+  const linksBefore = linksInLog().length;
   const reg = await regCall(regBody);
   // The dev mailer logs the verification link; take the newest one right away
-  // (later test sign-ups log their own links). Give stdout a moment to flush.
-  await new Promise((r) => setTimeout(r, 500));
-  const allLinks = [...apiLog().matchAll(/verify-email\?token=([A-Za-z0-9_\-%.]+)/g)];
-  const verifyToken = allLinks.length ? decodeURIComponent(allLinks[allLinks.length - 1][1]) : null;
+  // (later test sign-ups log their own links). stdout can lag, so wait up to 5 s.
+  let allLinks = linksInLog();
+  for (let i = 0; i < 50 && allLinks.length <= linksBefore; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    allLinks = linksInLog();
+  }
+  const verifyToken =
+    allLinks.length > linksBefore ? decodeURIComponent(allLinks[allLinks.length - 1][1]) : null;
   results.push({
     section,
     name: 'register: full profile → 200 with the workspace address',
@@ -1885,6 +1905,979 @@ export async function runMatrix({ base, password, ids: IDS, db, proxySecret, api
   } finally {
     await db.query(
       "UPDATE platform_settings SET value = 'true' WHERE setting_key = 'public_registration_enabled'",
+    );
+  }
+
+  // ── 11 · server-side sign-out (auth_sessions, migration 043) ──────────────
+  sec('11 · server-side sign-out');
+  {
+    const VIEWER = 'qa-viewer-a@qa.test';
+    const status = (want) => (r) => (r.status === want ? true : `want ${want}, got ${r.status}`);
+
+    // One sign-in on the central host, handed off to the tenant workspace.
+    const central = await login(VIEWER);
+    const me = await check('central session works', central, 'GET', '/auth/me', undefined, 200);
+    const viewerId = me.json?.id;
+    const ho = await check('handoff ticket issued', central, 'POST', '/auth/handoff', {}, (r) =>
+      r.status === 200 && r.json?.ticket ? true : `status ${r.status}`,
+    );
+    const ex = await check(
+      'workspace session from the ticket',
+      null,
+      'POST',
+      '/auth/handoff/exchange',
+      { ticket: ho.json?.ticket },
+      (r) => (r.status === 200 && r.json?.token ? true : `status ${r.status}`),
+      WS_A,
+    );
+    const workspace = ex.json?.token;
+    const sidOf = (t) =>
+      JSON.parse(Buffer.from(String(t).split('.')[1] ?? '', 'base64url').toString() || '{}').sid;
+    results.push({
+      section,
+      name: 'both tokens carry their own session id',
+      method: '-',
+      path: '-',
+      status: 0,
+      ok: !!sidOf(central) && !!sidOf(workspace) && sidOf(central) !== sidOf(workspace),
+      why: '',
+      detail: '',
+    });
+    const rows = await db.query(
+      'SELECT id, family_id FROM auth_sessions WHERE sid IN (?, ?) ORDER BY id',
+      [sidOf(central), sidOf(workspace)],
+    );
+    const [rootRow, childRow] = Array.isArray(rows[0]) ? rows[0] : rows;
+    results.push({
+      section,
+      name: 'workspace session belongs to the central sign-in (same family)',
+      method: 'DB',
+      path: 'auth_sessions',
+      status: 0,
+      ok:
+        !!rootRow &&
+        !!childRow &&
+        rootRow.family_id == null &&
+        Number(childRow.family_id) === Number(rootRow.id),
+      why: '',
+      detail: JSON.stringify({ rootRow, childRow }),
+    });
+
+    // A second, independent sign-in (another device).
+    const otherDevice = await login(VIEWER);
+
+    await check(
+      'sign out in the workspace',
+      workspace,
+      'POST',
+      '/auth/logout',
+      undefined,
+      200,
+      WS_A,
+    );
+    await check(
+      'workspace token refused after sign-out',
+      workspace,
+      'GET',
+      '/auth/me',
+      undefined,
+      status(401),
+      WS_A,
+    );
+    await check(
+      'central token of the same sign-in refused too',
+      central,
+      'GET',
+      '/auth/me',
+      undefined,
+      status(401),
+    );
+    await check(
+      'handoff with the ended sign-in refused',
+      central,
+      'POST',
+      '/auth/handoff',
+      {},
+      status(401),
+    );
+    await check('other device still signed in', otherDevice, 'GET', '/auth/me', undefined, 200);
+    await check("another user's session untouched", tB, 'GET', '/auth/me', undefined, 200, WS_B);
+
+    // Ticket issued, then its sign-in ends before it is exchanged → refused.
+    const s2 = await login(VIEWER);
+    const ho2 = await call(s2, 'POST', '/auth/handoff', {});
+    await call(s2, 'POST', '/auth/logout');
+    await check(
+      'ticket from a sign-in that has ended cannot open a workspace',
+      null,
+      'POST',
+      '/auth/handoff/exchange',
+      { ticket: ho2.json?.ticket },
+      status(401),
+      WS_A,
+    );
+
+    // Sign out on all devices.
+    const s3 = await login(VIEWER);
+    await check('sign out on all devices', s3, 'POST', '/auth/logout-all', undefined, (r) =>
+      r.status === 200 && r.json?.ended >= 2 ? true : `got ${r.status} ${r.text.slice(0, 80)}`,
+    );
+    await check('all-devices: this token refused', s3, 'GET', '/auth/me', undefined, status(401));
+    await check(
+      'all-devices: other device refused',
+      otherDevice,
+      'GET',
+      '/auth/me',
+      undefined,
+      status(401),
+    );
+
+    // Changing my password keeps this sign-in and ends the others.
+    const keep = await login(VIEWER);
+    const drop = await login(VIEWER);
+    await check(
+      'change password',
+      keep,
+      'POST',
+      '/auth/change-password',
+      { currentPassword: PASS, newPassword: PASS },
+      200,
+    );
+    await check('password change: this sign-in kept', keep, 'GET', '/auth/me', undefined, 200);
+    await check(
+      'password change: other sign-in ended',
+      drop,
+      'GET',
+      '/auth/me',
+      undefined,
+      status(401),
+    );
+
+    // An administrator's password reset ends every session of that member.
+    if (viewerId) {
+      await check(
+        'admin resets the member password',
+        tAlive,
+        'POST',
+        `/users/${viewerId}/reset-password`,
+        { newPassword: PASS },
+        [200, 201],
+        WS_A,
+      );
+      await check(
+        'admin reset: member session ended',
+        keep,
+        'GET',
+        '/auth/me',
+        undefined,
+        status(401),
+      );
+      await db.query('UPDATE users SET must_change_password = 0 WHERE id = ?', [viewerId]);
+    }
+  }
+
+  // ── 12 · Your sessions (list / end one / end the others) ───────────────────
+  sec('12 · Your sessions');
+  {
+    const VIEWER = 'qa-viewer-a@qa.test';
+    const status = (want) => (r) => (r.status === want ? true : `want ${want}, got ${r.status}`);
+    const laptop = await login(VIEWER);
+    const phone = await login(VIEWER);
+    const tablet = await login(VIEWER);
+    const otherUser = await login('qa-viewer-b@qa.test');
+
+    const listed = await check(
+      'list your sign-ins',
+      laptop,
+      'GET',
+      '/auth/sessions',
+      undefined,
+      (r) =>
+        r.status === 200 &&
+        Array.isArray(r.json?.data) &&
+        r.json.data.length >= 3 &&
+        r.json.data.filter((x) => x.current).length === 1
+          ? true
+          : `status ${r.status} ${r.text.slice(0, 120)}`,
+    );
+    const mine = listed.json?.data ?? [];
+    const current = mine.find((x) => x.current);
+    await check(
+      'the list never shows a session id or token',
+      laptop,
+      'GET',
+      '/auth/sessions',
+      undefined,
+      (r) => (r.status === 200 && !/"sid"|eyJ/.test(r.text) ? true : 'leaks sid/token'),
+    );
+
+    const theirs = await check(
+      'another user lists only their own',
+      otherUser,
+      'GET',
+      '/auth/sessions',
+      undefined,
+      (r) =>
+        r.status === 200 && !r.json?.data?.some((x) => mine.some((m) => m.id === x.id))
+          ? true
+          : `status ${r.status}`,
+    );
+    const theirId = theirs.json?.data?.[0]?.id;
+    await check(
+      "cannot end another user's sign-in → 404",
+      laptop,
+      'POST',
+      `/auth/sessions/${theirId}/end`,
+      undefined,
+      status(404),
+    );
+    await check('their sign-in still works', otherUser, 'GET', '/auth/me', undefined, 200);
+    await check(
+      'unknown id → 404',
+      laptop,
+      'POST',
+      '/auth/sessions/999999999/end',
+      undefined,
+      status(404),
+    );
+    await check(
+      'malformed id → 404',
+      laptop,
+      'POST',
+      '/auth/sessions/1%20OR%201=1/end',
+      undefined,
+      status(404),
+    );
+    await check('no token → 401', null, 'GET', '/auth/sessions', undefined, status(401));
+
+    // End one other sign-in (the phone) from the laptop.
+    const phoneMe = await call(phone, 'GET', '/auth/sessions');
+    const phoneId = phoneMe.json?.data?.find((x) => x.current)?.id;
+    await check(
+      'end another of your sign-ins',
+      laptop,
+      'POST',
+      `/auth/sessions/${phoneId}/end`,
+      undefined,
+      200,
+    );
+    await check('that device is signed out', phone, 'GET', '/auth/me', undefined, status(401));
+    await check(
+      'ending it again → 404',
+      laptop,
+      'POST',
+      `/auth/sessions/${phoneId}/end`,
+      undefined,
+      status(404),
+    );
+    await check('this browser is still signed in', laptop, 'GET', '/auth/me', undefined, 200);
+
+    // Sign out of the others: tablet ends, laptop stays.
+    await check(
+      'sign out other sign-ins',
+      laptop,
+      'POST',
+      '/auth/sessions/others/end',
+      undefined,
+      (r) => (r.status === 200 && r.json?.ended >= 1 ? true : `status ${r.status}`),
+    );
+    await check('others: tablet signed out', tablet, 'GET', '/auth/me', undefined, status(401));
+    await check('others: this browser kept', laptop, 'GET', '/auth/me', undefined, 200);
+    await check('others: other user untouched', otherUser, 'GET', '/auth/me', undefined, 200);
+    await check('only this sign-in is left', laptop, 'GET', '/auth/sessions', undefined, (r) =>
+      r.status === 200 && r.json?.data?.length === 1 && r.json.data[0].id === current?.id
+        ? true
+        : `got ${r.json?.data?.length}`,
+    );
+    await call(laptop, 'POST', '/auth/logout');
+    await call(otherUser, 'POST', '/auth/logout');
+  }
+
+  // ── 13 · new sign-in notice (migration 044) ────────────────────────────────
+  sec('13 · new sign-in notice');
+  {
+    const WHO = 'qa-viewer-b@qa.test';
+    const UA_PHONE =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1' +
+      // A device tag unique to this run (letters only: versions/digits are
+      // ignored when devices are compared), so reruns on the same test DB
+      // still see a never-used device.
+      ` QaRun/${Array.from({ length: 10 }, () => 'abcdefghijklmnopqrstuvwxyz'[Math.floor(Math.random() * 26)]).join('')}`;
+    const noticeRe = /\[mail:dev\] Security: New sign-in to your account → qa-viewer-b@qa\.test/g;
+    const notices = () => (apiLog().match(noticeRe) ?? []).length;
+    const waitForNotices = async (atLeast) => {
+      for (let i = 0; i < 50 && notices() < atLeast; i++)
+        await new Promise((r) => setTimeout(r, 100));
+      return notices();
+    };
+    const signInAs = (ua, ip) =>
+      call(
+        null,
+        'POST',
+        '/auth/login',
+        { email: WHO, password: PASS },
+        { 'user-agent': ua, __clientIp: ip },
+      );
+
+    // Earlier sections already signed this user in from the test client's agent.
+    const before = notices();
+    const known = await signInAs('node', '198.51.100.30');
+    await new Promise((r) => setTimeout(r, 300));
+    results.push({
+      section,
+      name: 'known device: no notice',
+      method: 'POST',
+      path: '/auth/login',
+      status: known.status,
+      ok: known.status === 200 && notices() === before,
+      why: `notices ${before} → ${notices()}`,
+      detail: '',
+    });
+
+    const fresh = await signInAs(UA_PHONE, '198.51.100.31');
+    const after = await waitForNotices(before + 1);
+    results.push({
+      section,
+      name: 'new device: owner emailed',
+      method: 'POST',
+      path: '/auth/login',
+      status: fresh.status,
+      ok: fresh.status === 200 && after === before + 1,
+      why: `notices ${before} → ${after}`,
+      detail: '',
+    });
+    const mailLine =
+      apiLog()
+        .split('\n')
+        .reverse()
+        .find((l) => /New sign-in|signed in from/.test(l)) ?? '';
+    results.push({
+      section,
+      name: 'the email never carries a token or session id',
+      method: '-',
+      path: 'mail log',
+      status: 0,
+      ok: !/eyJ|"sid"/.test(mailLine),
+      why: 'token-like text in the notice',
+      detail: '',
+    });
+    await check(
+      'new device: marked on Your sessions',
+      fresh.json?.token,
+      'GET',
+      '/auth/sessions',
+      undefined,
+      (r) =>
+        r.status === 200 && r.json?.data?.find((x) => x.current)?.newDevice === true
+          ? true
+          : `status ${r.status}`,
+    );
+    const auditRows = await db.query(
+      `SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'NEW_DEVICE_SIGN_IN' AND description LIKE ?`,
+      [`%${WHO}%`],
+    );
+    const auditN = Number((Array.isArray(auditRows[0]) ? auditRows[0] : auditRows)[0]?.n ?? 0);
+    results.push({
+      section,
+      name: 'new device: audited',
+      method: 'DB',
+      path: 'audit_logs',
+      status: 0,
+      ok: auditN >= 1,
+      why: `rows ${auditN}`,
+      detail: '',
+    });
+
+    const again = await signInAs(
+      UA_PHONE.replace('18_1', '18_2').replace('18.1', '18.2'),
+      '198.51.100.32',
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    results.push({
+      section,
+      name: 'same device after an update: no second notice',
+      method: 'POST',
+      path: '/auth/login',
+      status: again.status,
+      ok: again.status === 200 && notices() === after,
+      why: `notices ${after} → ${notices()}`,
+      detail: '',
+    });
+    for (const t of [known.json?.token, fresh.json?.token, again.json?.token]) {
+      if (t) await call(t, 'POST', '/auth/logout');
+    }
+  }
+
+  // ── 14 · notification bell (security notices, migration 045) ───────────────
+  sec('14 · notification bell');
+  {
+    const status = (want) => (r) => (r.status === want ? true : `want ${want}, got ${r.status}`);
+    await db.query(
+      "UPDATE users SET security_notices_seen_at = NULL WHERE email = 'qa-viewer-b@qa.test'",
+    );
+    const b = await login('qa-viewer-b@qa.test'); // known device: not a notice itself
+    const a = await login('qa-viewer-a@qa.test');
+    const bMe = await call(b, 'GET', '/auth/sessions');
+    const bCurrent = bMe.json?.data?.find((x) => x.current)?.id;
+
+    const first = await check(
+      'B sees the new-device sign-in from section 13, unread',
+      b,
+      'GET',
+      '/auth/notices',
+      undefined,
+      (r) =>
+        r.status === 200 &&
+        r.json?.unread >= 1 &&
+        r.json?.data?.some(
+          (n) => n.kind === 'NEW_DEVICE_SIGN_IN' && n.unread && /iPhone/.test(n.userAgent ?? ''),
+        )
+          ? true
+          : `status ${r.status} ${r.text.slice(0, 160)}`,
+    );
+    results.push({
+      section,
+      name: 'the asking sign-in is never listed',
+      method: 'GET',
+      path: '/auth/notices',
+      status: first.status,
+      ok: !first.json?.data?.some((n) => n.id === bCurrent),
+      why: '',
+      detail: '',
+    });
+    await check(
+      'notices never carry a session id or token',
+      b,
+      'GET',
+      '/auth/notices',
+      undefined,
+      (r) => (r.status === 200 && !/"sid"|eyJ/.test(r.text) ? true : 'leaks sid/token'),
+    );
+    await check("A never sees B's notices", a, 'GET', '/auth/notices', undefined, (r) =>
+      r.status === 200 && !r.json?.data?.some((n) => first.json?.data?.some((m) => m.id === n.id))
+        ? true
+        : `status ${r.status}`,
+    );
+    await check('A marking read does not touch B', a, 'POST', '/auth/notices/seen', undefined, 200);
+    await check('B still unread', b, 'GET', '/auth/notices', undefined, (r) =>
+      r.status === 200 && r.json?.unread >= 1 ? true : `unread ${r.json?.unread}`,
+    );
+    await check('B opens the bell', b, 'POST', '/auth/notices/seen', undefined, 200);
+    await check('B: all read, notices still listed', b, 'GET', '/auth/notices', undefined, (r) =>
+      r.status === 200 &&
+      r.json?.unread === 0 &&
+      r.json?.data?.length >= 1 &&
+      !r.json.data.some((n) => n.unread)
+        ? true
+        : `unread ${r.json?.unread}`,
+    );
+    await check('no token → 401', null, 'GET', '/auth/notices', undefined, status(401));
+    await check(
+      'no token → 401 (mark read)',
+      null,
+      'POST',
+      '/auth/notices/seen',
+      undefined,
+      status(401),
+    );
+    await call(a, 'POST', '/auth/logout');
+    await call(b, 'POST', '/auth/logout');
+  }
+
+  // ── 15 · bell: password events (migration 046) ─────────────────────────────
+  sec('15 · bell: password events');
+  {
+    const status = (want) => (r) => (r.status === want ? true : `want ${want}, got ${r.status}`);
+    const VIEWER_B = 'qa-viewer-b@qa.test';
+    const eventsOf = (r, kind) => (r.json?.data ?? []).filter((n) => n.kind === kind);
+    await db.query(`UPDATE users SET security_notices_seen_at = NOW(6) WHERE email = ?`, [
+      VIEWER_B,
+    ]);
+
+    const b1 = await login(VIEWER_B);
+    const bId = (await call(b1, 'GET', '/auth/me')).json?.id;
+    await check(
+      'B changes their password',
+      b1,
+      'POST',
+      '/auth/change-password',
+      { currentPassword: PASS, newPassword: PASS },
+      200,
+    );
+    await check(
+      'listed in the browser that did it, but not unread',
+      b1,
+      'GET',
+      '/auth/notices',
+      undefined,
+      (r) => {
+        const ev = eventsOf(r, 'PASSWORD_CHANGED')[0];
+        return r.status === 200 &&
+          ev &&
+          ev.unread === false &&
+          ev.title === 'Your password was changed'
+          ? true
+          : `got ${JSON.stringify(ev)}`;
+      },
+    );
+
+    const adminB = await login('qa-admin-b@qa.test');
+    await check(
+      'B admin resets the member password',
+      adminB,
+      'POST',
+      `/users/${bId}/reset-password`,
+      { newPassword: PASS },
+      [200, 201],
+      WS_B,
+    );
+    await db.query('UPDATE users SET must_change_password = 0 WHERE id = ?', [bId]);
+    const b2 = await login(VIEWER_B);
+    const after = await check(
+      'the member sees the admin reset, unread',
+      b2,
+      'GET',
+      '/auth/notices',
+      undefined,
+      (r) => {
+        const ev = eventsOf(r, 'ADMIN_PASSWORD_RESET')[0];
+        return r.status === 200 && ev && ev.unread === true && ev.byAdmin === true
+          ? true
+          : `got ${JSON.stringify(ev)}`;
+      },
+    );
+    const resetEv = eventsOf(after, 'ADMIN_PASSWORD_RESET')[0];
+    results.push({
+      section,
+      name: "the admin's IP and browser are not shown to the member",
+      method: 'GET',
+      path: '/auth/notices',
+      status: after.status,
+      ok: !!resetEv && resetEv.ip === null && resetEv.userAgent === null,
+      why: JSON.stringify(resetEv ?? null),
+      detail: '',
+    });
+    results.push({
+      section,
+      name: 'events never expose internal ids of the actor sign-in',
+      method: 'GET',
+      path: '/auth/notices',
+      status: after.status,
+      ok: !/actorFamilyId|actor_family_id|"sid"|eyJ/.test(after.text),
+      why: 'internal field leaked',
+      detail: '',
+    });
+    await check(
+      "B admin's own bell does not show the member's events",
+      adminB,
+      'GET',
+      '/auth/notices',
+      undefined,
+      (r) =>
+        r.status === 200 && eventsOf(r, 'ADMIN_PASSWORD_RESET').length === 0 ? true : 'leaked',
+    );
+    const a = await login('qa-viewer-a@qa.test');
+    await check(
+      "another tenant's user never sees them",
+      a,
+      'GET',
+      '/auth/notices',
+      undefined,
+      (r) =>
+        r.status === 200 &&
+        !(r.json?.data ?? []).some((n) => n.kind?.startsWith('PASSWORD') && n.key === resetEv?.key)
+          ? true
+          : 'leaked',
+    );
+    const rows = await db.query(
+      `SELECT kind, by_admin, ip_address FROM security_notices WHERE user_id = ? ORDER BY id DESC LIMIT 2`,
+      [bId],
+    );
+    const list = Array.isArray(rows[0]) ? rows[0] : rows;
+    results.push({
+      section,
+      name: 'stored for the member only, admin reset without IP',
+      method: 'DB',
+      path: 'security_notices',
+      status: 0,
+      ok:
+        list[0]?.kind === 'ADMIN_PASSWORD_RESET' &&
+        Number(list[0]?.by_admin) === 1 &&
+        list[0]?.ip_address === null &&
+        list[1]?.kind === 'PASSWORD_CHANGED',
+      why: JSON.stringify(list),
+      detail: '',
+    });
+    for (const t of [b1, b2, adminB, a]) await call(t, 'POST', '/auth/logout');
+    await check(
+      'ended sign-ins cannot read the bell',
+      b2,
+      'GET',
+      '/auth/notices',
+      undefined,
+      status(401),
+    );
+  }
+
+  // ── 16. remember this device ───────────────────────────────────────────────
+  {
+    sec('16. remember this device');
+    // Own browser IP: sign-in is rate limited per IP (10/min).
+    const IP = { __clientIp: '198.51.100.16' };
+    const email = 'qa-super@qa.test';
+    const jwtClaims = (t) => {
+      try {
+        return JSON.parse(Buffer.from(String(t).split('.')[1], 'base64url').toString('utf8'));
+      } catch {
+        return {};
+      }
+    };
+    /** Password step (+ code when asked); returns the final response. */
+    async function signIn(trust, { remember = false, withCode = true } = {}) {
+      const h = { ...IP, ...(trust ? { 'x-device-trust': trust } : {}) };
+      let r = await call(
+        null,
+        'POST',
+        '/auth/login',
+        remember ? { email, password: PASS, remember: true } : { email, password: PASS },
+        h,
+      );
+      if (r.json?.mfaRequired === 'verify' && withCode) {
+        r = await call(
+          null,
+          'POST',
+          '/auth/mfa/verify',
+          remember
+            ? { challenge: r.json.challenge, code: await freshCode(), remember: true }
+            : { challenge: r.json.challenge, code: await freshCode() },
+          h,
+        );
+      }
+      return r;
+    }
+
+    const first = await signIn(null, { remember: true });
+    const device = first.json?.deviceTrust?.token;
+    results.push({
+      section,
+      name: 'code step with "remember" returns a device secret (only once)',
+      method: 'POST',
+      path: '/auth/mfa/verify',
+      status: first.status,
+      ok: first.status === 200 && /^[A-Za-z0-9_-]{43}$/.test(device ?? ''),
+      why: JSON.stringify(first.json?.deviceTrust ?? null),
+      detail: first.status === 200 ? '' : first.text.slice(0, 220),
+    });
+    const rows = await db.query(
+      `SELECT token_hash, with_mfa FROM trusted_devices t JOIN users u ON u.id = t.user_id
+        WHERE u.email = ? AND t.revoked_at IS NULL ORDER BY t.id DESC LIMIT 1`,
+      [email],
+    );
+    const row = (Array.isArray(rows[0]) ? rows[0] : rows)[0];
+    results.push({
+      section,
+      name: 'only a hash is stored, marked as two-step',
+      method: 'DB',
+      path: 'trusted_devices',
+      status: 0,
+      ok: !!row && Number(row.with_mfa) === 1 && row.token_hash !== device && row.token_hash.length === 64,
+      why: JSON.stringify(row ?? null),
+      detail: '',
+    });
+
+    const skipped = await check(
+      'remembered device: password alone gives a two-step session',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) =>
+        r.status === 200 && r.json?.token && !r.json?.mfaRequired && jwtClaims(r.json.token).mfa === true
+          ? true
+          : `status ${r.status} ${r.json?.mfaRequired ?? ''}`,
+      { ...IP, 'x-device-trust': device },
+    );
+    const tTrusted = skipped.json?.token;
+    await check(
+      'remembered device: the password is still checked',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: 'wrong-password' },
+      401,
+      { ...IP, 'x-device-trust': device },
+    );
+    await check(
+      'a made-up secret still asks for the code',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) => (r.json?.mfaRequired === 'verify' ? true : `got ${r.status}`),
+      { ...IP, 'x-device-trust': 'Z'.repeat(43) },
+    );
+    const listed = await check(
+      'listed on "Your sessions", marked as this browser',
+      tTrusted,
+      'GET',
+      '/auth/trusted-devices',
+      undefined,
+      (r) =>
+        r.status === 200 && (r.json?.data ?? []).some((d) => d.thisDevice && d.withMfa)
+          ? true
+          : 'not listed',
+      { 'x-device-trust': device },
+    );
+    const deviceId = (listed.json?.data ?? []).find((d) => d.thisDevice)?.id;
+    results.push({
+      section,
+      name: 'the list never exposes the secret or its hash',
+      method: 'GET',
+      path: '/auth/trusted-devices',
+      status: listed.status,
+      ok: !listed.text.includes(device) && !/token_hash|tokenHash|[0-9a-f]{64}/.test(listed.text),
+      why: 'secret leaked',
+      detail: '',
+    });
+    const other = await login('qa-viewer-a@qa.test');
+    await check(
+      "another account cannot see or forget it",
+      other,
+      'GET',
+      '/auth/trusted-devices',
+      undefined,
+      (r) =>
+        r.status === 200 && !(r.json?.data ?? []).some((d) => d.id === deviceId) ? true : 'leaked',
+    );
+    await check(
+      "another account's forget → 404",
+      other,
+      'POST',
+      `/auth/trusted-devices/${deviceId}/forget`,
+      undefined,
+      404,
+    );
+    await call(other, 'POST', '/auth/logout');
+    await check('forget it', tTrusted, 'POST', `/auth/trusted-devices/${deviceId}/forget`, undefined, 200);
+    await check(
+      'forgotten: the code is asked again',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) => (r.json?.mfaRequired === 'verify' ? true : `got ${r.status}`),
+      { ...IP, 'x-device-trust': device },
+    );
+
+    // Remember again, then "sign out everywhere" forgets it too.
+    const again = await signIn(null, { remember: true });
+    const device2 = again.json?.deviceTrust?.token;
+    await call(again.json?.token, 'POST', '/auth/logout-all');
+    await check(
+      'sign out everywhere forgets remembered devices',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) => (r.json?.mfaRequired === 'verify' ? true : `got ${r.status}`),
+      { ...IP, 'x-device-trust': device2 ?? '' },
+    );
+    await check(
+      'not remembered unless asked',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) => (r.json?.mfaRequired === 'verify' && !r.json?.deviceTrust ? true : `got ${r.status}`),
+      IP,
+    );
+  }
+
+  // ── 17. sliding sessions ───────────────────────────────────────────────────
+  {
+    sec('17. sliding sessions');
+    const jwt = (t) => {
+      try {
+        return JSON.parse(Buffer.from(String(t).split('.')[1], 'base64url').toString('utf8'));
+      } catch {
+        return {};
+      }
+    };
+    const t1 = await login('qa-admin-c@qa.test');
+    const c1 = jwt(t1);
+    results.push({
+      section,
+      name: 'a sign-in token lives for the idle limit (30 min)',
+      method: 'POST',
+      path: '/auth/login',
+      status: 200,
+      ok: c1.exp - c1.iat === 1800,
+      why: `exp-iat = ${c1.exp - c1.iat}`,
+      detail: '',
+    });
+    await check('refresh without a session → 401', null, 'POST', '/auth/refresh', undefined, 401);
+    const r1 = await check(
+      'refresh renews the same session',
+      t1,
+      'POST',
+      '/auth/refresh',
+      undefined,
+      (r) =>
+        r.status === 200 && jwt(r.json?.token).sid === c1.sid && r.json?.expiresIn > 1790
+          ? true
+          : `status ${r.status}`,
+    );
+    const t2 = r1.json?.token;
+    await check('the renewed token works', t2, 'GET', '/auth/me', undefined, 200);
+    const rows = await db.query(
+      'SELECT TIMESTAMPDIFF(SECOND, NOW(6), expires_at) AS left_s FROM auth_sessions WHERE sid = ?',
+      [c1.sid],
+    );
+    const left = Number((Array.isArray(rows[0]) ? rows[0] : rows)[0]?.left_s);
+    results.push({
+      section,
+      name: 'the server-side session was extended',
+      method: 'DB',
+      path: 'auth_sessions',
+      status: 0,
+      ok: left > 1780 && left <= 1800,
+      why: `seconds left ${left}`,
+      detail: '',
+    });
+    // 5 minutes left of the 7-day maximum: renewal is capped there.
+    await db.query(
+      'UPDATE auth_sessions SET created_at = NOW(6) - INTERVAL 604500 SECOND WHERE sid = ?',
+      [c1.sid],
+    );
+    await check(
+      'never renewed past 7 days from the sign-in',
+      t2,
+      'POST',
+      '/auth/refresh',
+      undefined,
+      (r) => (r.status === 200 && r.json?.expiresIn <= 300 ? true : `expiresIn ${r.json?.expiresIn}`),
+    );
+    await db.query(
+      'UPDATE auth_sessions SET created_at = NOW(6) - INTERVAL 604801 SECOND WHERE sid = ?',
+      [c1.sid],
+    );
+    await check('past the maximum → refused', t2, 'POST', '/auth/refresh', undefined, 401);
+    const t3 = await login('qa-admin-c@qa.test');
+    await call(t3, 'POST', '/auth/logout');
+    await check('an ended session cannot be renewed', t3, 'POST', '/auth/refresh', undefined, 401);
+  }
+
+  // ── 18. platform admin turns off their own two-step (opt-out) ──────────────
+  {
+    sec('18. platform admin two-step opt-out');
+    const IP = { __clientIp: '198.51.100.18' };
+    const email = 'qa-super@qa.test';
+    const jwt = (t) => {
+      try {
+        return JSON.parse(Buffer.from(String(t).split('.')[1], 'base64url').toString('utf8'));
+      } catch {
+        return {};
+      }
+    };
+    const t1 = await login(email);
+    await check(
+      'required for platform admins, but they may turn off their own',
+      t1,
+      'GET',
+      '/auth/mfa/status',
+      undefined,
+      (r) =>
+        r.status === 200 && r.json?.requiredBy === 'platform' && r.json?.canDisable === true
+          ? true
+          : JSON.stringify(r.json),
+    );
+    const off = await check(
+      'turn off own two-step → a new session without two-step',
+      t1,
+      'POST',
+      '/auth/mfa/disable',
+      { password: PASS, code: await freshCode() },
+      (r) => (r.status === 200 && r.json?.token && !jwt(r.json.token).mfa ? true : `status ${r.status}`),
+      IP,
+    );
+    const t2 = off.json?.token;
+    await check('that session works (opted out)', t2, 'GET', '/auth/me', undefined, 200);
+    await check('the old session was ended', t1, 'GET', '/auth/me', undefined, 401);
+    await check(
+      'Platform → Settings shows the opt-out',
+      t2,
+      'GET',
+      '/security/platform-mfa',
+      undefined,
+      (r) =>
+        r.status === 200 &&
+        r.json?.required === true &&
+        (r.json?.admins ?? []).some((a) => a.email === email && a.optedOut && !a.mfaEnabled)
+          ? true
+          : JSON.stringify(r.json?.admins ?? r.json),
+    );
+    const pw = await check(
+      'password alone now signs in',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) => (r.status === 200 && r.json?.token && !r.json?.mfaRequired ? true : JSON.stringify(r.json)),
+      IP,
+    );
+    await check(
+      'without two-step it cannot change two-step settings',
+      pw.json?.token,
+      'PUT',
+      '/security/platform-mfa',
+      { required: false },
+      403,
+    );
+    const rows = await db.query(
+      'SELECT mfa_opted_out_at FROM users WHERE email = ?',
+      [email],
+    );
+    results.push({
+      section,
+      name: 'stored on the account only',
+      method: 'DB',
+      path: 'users',
+      status: 0,
+      ok: !!(Array.isArray(rows[0]) ? rows[0] : rows)[0]?.mfa_opted_out_at,
+      why: 'mfa_opted_out_at not set',
+      detail: '',
+    });
+    await check(
+      'tenant members still follow their workspace policy',
+      await login('qa-viewer-a@qa.test'),
+      'GET',
+      '/auth/mfa/status',
+      undefined,
+      (r) =>
+        r.status === 200 && r.json?.optedOut === false && r.json?.isPlatform === false
+          ? true
+          : JSON.stringify(r.json),
+    );
+    // Turning it on again ends the opt-out: the code is asked again.
+    const start = await call(pw.json?.token, 'POST', '/auth/mfa/authenticator/start', {});
+    mfa.secret = start.json?.secret;
+    mfa.lastStep = 0;
+    await check(
+      'turn it on again',
+      pw.json?.token,
+      'POST',
+      '/auth/mfa/authenticator/confirm',
+      { code: await freshCode() },
+      (r) => (r.status === 200 && jwt(r.json?.token).mfa === true ? true : `status ${r.status}`),
+    );
+    await check(
+      'opt-out ended: the code is asked again',
+      null,
+      'POST',
+      '/auth/login',
+      { email, password: PASS },
+      (r) => (r.json?.mfaRequired === 'verify' ? true : JSON.stringify(r.json)),
+      IP,
     );
   }
 
