@@ -82,8 +82,17 @@ pnpm run docker:up
 ```powershell
 pnpm run migrate:up      # forward-only SQL migrations (001 → 049)
 pnpm run seed            # reference data
-pnpm --filter @attendance/database seed:rbac   # roles, permissions + the platform super admin
+pnpm run seed:rbac       # roles, permissions + the platform super admin
 ```
+
+To start over with an empty local database, run `pnpm db:fresh`. It drops `DB_DATABASE`,
+recreates it, runs every migration and both seeds.
+
+- It asks you to type the database name first. In scripts, pass `-- --confirm=attendance_db`.
+- Add `-- --backup` to save a dump in `backups/` first.
+- Add `-- --empty` to stop once the database is empty.
+- It refuses to run when `NODE_ENV=production`, when `DB_HOST` is not this machine, and on a
+  `_test` database.
 
 `seed:rbac` creates the platform super admin: by default `superadmin@techive.local` with
 password `ChangeMe#123`, which must be changed at first sign-in. Change these with
@@ -248,5 +257,3 @@ att/
 - **Transactional Outbox Decoupling**: Downstream HRMS downtime or network timeouts cannot block attendance database transactions.
 - **Server-Side Sessions**: Every token must match a live `auth_sessions` row. Signing out, "sign out everywhere", and password or two-step changes take effect immediately. Remembered-device secrets are stored only as SHA-256 hashes, in HttpOnly cookies.
 - **Zero-Plaintext Secret Storage**: Database models and audit tables store only secret references (`env:VAR_NAME` or Vault ARNs); credentials are recursively redacted from logs and snapshots.
-#   a t t e n d a n c e - c e n t r a l  
- 
