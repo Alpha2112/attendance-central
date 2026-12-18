@@ -14,7 +14,7 @@
   "dependencies": {
     "@nestjs/common": "^11.0.10",
     "pino": "^9.6.0",
-    "pino-pretty": "^13.0.0"
+    "pino-pretty": "^13.2.0"
   },
   "devDependencies": {
     "typescript": "^5.7.3",

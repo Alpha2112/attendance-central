@@ -20,7 +20,7 @@
     "@attendance/logging": "workspace:*",
     "@attendance/observability": "workspace:*",
     "@attendance/redis": "workspace:*",
-    "tsx": "^4.19.3"
+    "tsx": "^4.23.16"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
